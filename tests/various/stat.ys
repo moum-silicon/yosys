@@ -77,3 +77,30 @@ logger -expect log "4  112.493 cells" 1
 logger -expect log "2   94.349   sg13g2_dfrbp_1" 1
 logger -expect-no-warnings
 stat -liberty ../../tests/liberty/foundry_data/sg13g2_stdcell_typ_1p20V_25C.lib.filtered.gz -top \top
+
+# $scopeinfo cells have no area and must not be reported as unknown,
+# but a really missing cell type must still be reported
+design -reset
+read_rtlil << EOT2
+module \top_scope
+  wire input 1 \A
+  wire output 2 \Y
+  wire output 3 \Z
+  cell $scopeinfo \scope
+    parameter \TYPE "module"
+  end
+  cell \sg13g2_or2_1 \sub
+    connect \A \A
+    connect \B 1'0
+    connect \Y \Y
+  end
+  cell \no_such_cell \missing
+    connect \A \A
+    connect \Y \Z
+  end
+end
+EOT2
+logger -expect log "Area for cell type .no_such_cell is unknown!" 1
+logger -expect log "Area for cell type .* is unknown!" 1
+logger -expect log "1 +- +.scopeinfo" 1
+stat -liberty ../../tests/liberty/foundry_data/sg13g2_stdcell_typ_1p20V_25C.lib.filtered.gz

@@ -309,7 +309,9 @@ struct statdata_t {
 					local_num_cells_by_type[cell_type]++;
 
 				} else {
-					unknown_cell_area.insert(cell_type);
+					// $scopeinfo only carries hierarchy metadata, it has no area
+					if (cell->type != ID($scopeinfo))
+						unknown_cell_area.insert(cell_type);
 					num_cells++;
 					num_cells_by_type[cell_type]++;
 					local_num_cells++;
