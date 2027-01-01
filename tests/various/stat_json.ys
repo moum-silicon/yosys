@@ -1,0 +1,28 @@
+# stat -json must print valid JSON for every technology, also with -hierarchy
+! mkdir -p temp
+read_verilog <<EOT
+module sub(input a, b, output y);
+	assign y = a & b;
+endmodule
+module top(input a, b, c, output y);
+	wire t;
+	sub u0(a, b, t);
+	sub u1(t, c, y);
+endmodule
+EOT
+hierarchy -top top
+proc
+techmap
+
+tee -q -o temp/stat_json.json stat -json
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == [] for d in m.values()), m"
+tee -q -o temp/stat_json.json stat -json -hierarchy
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == [] for d in m.values()), m"
+tee -q -o temp/stat_json.json stat -json -tech cmos
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == ['estimated_num_transistors'] for d in m.values()), m"
+tee -q -o temp/stat_json.json stat -json -tech cmos -hierarchy
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == ['estimated_num_transistors'] for d in m.values()), m"
+tee -q -o temp/stat_json.json stat -json -tech xilinx
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == ['estimated_num_lc'] for d in m.values()), m"
+tee -q -o temp/stat_json.json stat -json -tech xilinx -hierarchy
+! python3 -c "import json; m=json.load(open('temp/stat_json.json'))['modules']; assert len(m) == 2 and all([k for k in d if k.startswith('estimated_')] == ['estimated_num_lc'] for d in m.values()), m"

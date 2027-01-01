@@ -629,15 +629,18 @@ struct statdata_t {
 					      .c_str());
 					first_line = false;
 				}
-			log("\n      }\n");
+			log("\n      }");
 			if (tech == "xilinx") {
-				log("         \"estimated_num_lc\": %u,\n", estimate_xilinx_lc());
+				log(",\n");
+				log("         \"estimated_num_lc\": %u", estimate_xilinx_lc());
 			}
 			if (tech == "cmos") {
 				bool tran_cnt_exact = true;
 				unsigned int tran_cnt = cmos_transistor_count(&tran_cnt_exact);
-				log("		 \"estimated_num_transistors\": \"%u%s\"\n", tran_cnt, tran_cnt_exact ? "" : "+");
+				log(",\n");
+				log("         \"estimated_num_transistors\": \"%u%s\"", tran_cnt, tran_cnt_exact ? "" : "+");
 			}
+			log("\n");
 			log("      }");
 
 		} else {
