@@ -12,6 +12,32 @@ performed, regardless of the actual architecture being used.
 .. seealso:: Advanced usage docs for
    :doc:`/using_yosys/synthesis/synth`
 
+.. tip::
+
+   Yosys commands, like `help`, are (usually) linked to their help text, try
+   clicking on it! Same goes for Yosys' built-in cells, like `$add`.
+
+   You can also type :cmd:fmt:`help <command>` in an interactive Yosys shell
+   session to get the same help text. That one was also a link! As is `help
+   $add`. Notice for that second one how the whole thing is a link? If the first
+   word is ``help`` then the whole thing should link to the help text for the
+   command or cell mentioned.
+
+..
+   If you're reading this it's probably because because you're reading the .rst
+   source file. In that case, you're limited to calling ``help <thing>``
+   yourself.
+
+   If something is in single backticks, like `help`, then it will generally be
+   resolving either to :cmd:ref:`help` (a link to the command help),
+   :cell:ref:`$add` (a link to the cell help), or falling back to
+   :yoscrypt:`some other thing` (a syntax highlighted Yosys script language
+   inline code block).
+
+   :cmd:fmt:`help <command>` is a newer format. The first word (`help` in this
+   case) is linked like a ``cmd:ref``, while the rest is a syntax highlighted
+   ``yoscrypt`` block.
+
 Demo design
 ~~~~~~~~~~~
 
@@ -78,9 +104,9 @@ Let's start with the section labeled ``begin``:
    :caption: ``begin`` section
    :name: synth_begin
 
-:yoscrypt:`read_verilog -D ICE40_HX -lib -specify +/ice40/cells_sim.v` loads the
-iCE40 cell models which allows us to include platform specific IP blocks in our
-design.  PLLs are a common example of this, where we might need to reference
+:yoscrypt:`read_verilog -D ICE40_HX -lib -specify -DTIMING=1 +/ice40/cells_sim.v`
+loads the iCE40 cell models which allows us to include platform specific IP blocks
+in our design.  PLLs are a common example of this, where we might need to reference
 ``SB_PLL40_CORE`` directly rather than being able to rely on mapping passes
 later.  Since our simple design doesn't use any of these IP blocks, we can skip
 this command for now.  Because these cell models will also be needed once we
@@ -199,7 +225,7 @@ opt_expr <adv_opt_expr>`.
 .. todo:: consider a brief glossary for terms like adff
 
 .. seealso:: Advanced usage docs for
-   
+
    - :doc:`/using_yosys/synthesis/proc`
    - :doc:`/using_yosys/synthesis/opt`
 
@@ -291,7 +317,10 @@ In `synth_ice40` we get these:
    :name: synth_flatten
    :caption: ``flatten`` section
 
-First off is `flatten`.  Flattening the design like this can allow for
+We start by runnning `check`.  This doesn't affect the design, but it can
+identify a few obvious problems which will cause errors later.  Calling it here
+lets us fail faster rather than wasting time on something we know is impossible.
+Next up is `flatten`.  Flattening the design like this can allow for
 optimizations between modules which would otherwise be missed.  Let's run
 :yoscrypt:`flatten;;` on our design.
 
@@ -318,7 +347,7 @@ and merged with the ``raddr`` wire feeding into the `$memrd` cell.  This wire
 merging happened during the call to `clean` which we can see in the
 :ref:`flat_clean`.
 
-.. note:: 
+.. note::
 
    `flatten` and `clean` would normally be combined into a
    single :yoterm:`yosys> flatten;;` output, but they appear separately here as
@@ -363,17 +392,14 @@ In the iCE40 flow, we start with the following commands:
    :caption: ``coarse`` section (part 1)
    :name: synth_coarse1
 
-We've already come across `opt_expr`, and `opt_clean` is the same as `clean` but
-with more verbose output.  The `check` pass identifies a few obvious problems
-which will cause errors later.  Calling it here lets us fail faster rather than
-wasting time on something we know is impossible.
-
-Next up is :yoscrypt:`opt -nodffe -nosdff` performing a set of simple
-optimizations on the design.  This command also ensures that only a specific
-subset of FF types are included, in preparation for the next command:
-:cmd:title:`fsm`.  Both `opt` and `fsm` are macro commands which are explored in
-more detail in :doc:`/using_yosys/synthesis/opt` and
-:doc:`/using_yosys/synthesis/fsm` respectively.
+We've already come across `opt_expr` and `check`, and `opt_clean` is the same as
+`clean` but with more verbose output.  Next up is :yoscrypt:`opt -nodffe
+-nosdff` performing a set of simple optimizations on the design.  This command
+also ensures that only a specific subset of FF types are included, in
+preparation for the next command: :cmd:title:`fsm`.  Both `opt` and `fsm` are
+macro commands which are explored in more detail in
+:doc:`/using_yosys/synthesis/opt` and :doc:`/using_yosys/synthesis/fsm`
+respectively.
 
 Up until now, the data path for ``rdata`` has remained the same since
 :ref:`rdata_flat`.  However the next call to `opt` does cause a change.
@@ -394,7 +420,7 @@ highlighted below:
    ``rdata`` output after `opt_dff`
 
 .. seealso:: Advanced usage docs for
-   
+
    - :doc:`/using_yosys/synthesis/fsm`
    - :doc:`/using_yosys/synthesis/opt`
 
@@ -406,7 +432,7 @@ The next group of commands performs a series of optimizations:
 .. literalinclude:: /code_examples/macro_commands/synth_ice40.ys
    :language: yoscrypt
    :start-at: wreduce
-   :end-before: t:$mul
+   :end-before: macc-only
    :dedent:
    :caption: ``coarse`` section (part 2)
    :name: synth_coarse2
@@ -461,7 +487,7 @@ memory read with appropriate enable (``EN=1'1``) and reset (``ARST=1'0`` and
 ``SRST=1'0``) inputs.
 
 .. seealso:: Advanced usage docs for
-   
+
    - :doc:`/using_yosys/synthesis/opt`
    - :doc:`/using_yosys/synthesis/techmap_synth`
    - :doc:`/using_yosys/synthesis/memory`
@@ -477,11 +503,18 @@ take a quick look at the commands here and describe what they do.
 
 .. literalinclude:: /code_examples/macro_commands/synth_ice40.ys
    :language: yoscrypt
-   :start-at: t:$mul
-   :end-before: alumacc
+   :start-at: macc-only
+   :end-at: chtype
    :dedent:
    :caption: ``coarse`` section (part 3)
    :name: synth_coarse3
+
+The first three commands reassociate sums of products.  :yoscrypt:`alumacc
+-macc-only` collects each chain of `$mul` and `$add` cells into a single
+`$macc_v2` cell, and :yoscrypt:`maccmap -unmap` lowers it straight back to
+`$mul` and `$add` cells, but as a chain with the plain addends first, so that
+every multiplier has an adder of its own for `ice40_dsp` to absorb.
+`opt_clean` then removes the original cells.
 
 :yoscrypt:`wreduce t:$mul` performs width reduction again, this time targetting
 only cells of type `$mul`.  :yoscrypt:`techmap -map +/mul2dsp.v -map
@@ -497,8 +530,6 @@ signals.  `setattr` removes the now unnecessary ``mul2dsp`` attribute.
 `opt_expr` we've already come across for const folding and simple expression
 rewriting, the ``-fine`` option just enables more fine-grain optimizations.
 Then we perform width reduction a final time and clear the selection.
-
-.. todo:: ``ice40_dsp`` is pmgen
 
 Finally we have `ice40_dsp`: similar to the `memory_dff` command we saw in the
 previous section, this merges any surrounding registers into the ``SB_MAC16``
@@ -516,7 +547,7 @@ That brings us to the fourth and final part for the iCE40 synthesis flow:
 
 .. literalinclude:: /code_examples/macro_commands/synth_ice40.ys
    :language: yoscrypt
-   :start-at: alumacc
+   :start-after: chtype
    :end-before: map_ram:
    :dedent:
    :caption: ``coarse`` section (part 4)
@@ -585,7 +616,7 @@ The remaining sections each map a different type of hardware and are much more
 architecture dependent than the previous sections.  As such we will only be
 looking at each section very briefly.
 
-If you skipped calling :yoscrypt:`read_verilog -D ICE40_HX -lib -specify
+If you skipped calling :yoscrypt:`read_verilog -D ICE40_HX -lib -specify -DTIMING=1
 +/ice40/cells_sim.v` earlier, do it now.
 
 Memory blocks
@@ -659,7 +690,7 @@ into flip flops (the ``logic fallback``) with `memory_map`.
    complex.
 
 .. seealso:: Advanced usage docs for
-   
+
    - :doc:`/using_yosys/synthesis/techmap_synth`
    - :doc:`/using_yosys/synthesis/memory`
 
@@ -757,7 +788,7 @@ cells.
    ``rdata`` output after :ref:`map_cells`
 
 .. seealso:: Advanced usage docs for
-   
+
    - :doc:`/using_yosys/synthesis/techmap_synth`
    - :doc:`/using_yosys/synthesis/abc`
 

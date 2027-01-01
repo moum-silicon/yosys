@@ -91,6 +91,11 @@ void AstNode::fixup_hierarchy_flags(bool force_descend)
 			children[0]->set_in_param_flag(true, force_descend);
 		break;
 
+	case AST_ASSIGN_PATTERN:
+		for (auto& child : children)
+			child->set_in_param_flag(in_param, force_descend);
+		break;
+
 	case AST_GENFOR:
 	case AST_FOR:
 		for (auto& child : children) {
@@ -144,8 +149,7 @@ Fmt AstNode::processFormat(int stage, bool sformat_like, int default_base, size_
 		while (node_arg->simplify(true, stage, -1, false)) { }
 
 		VerilogFmtArg arg = {};
-		arg.filename = *location.begin.filename;
-		arg.first_line = location.begin.line;
+		arg.src = location.to_loc();
 		if (node_arg->type == AST_CONSTANT && node_arg->is_string) {
 			arg.type = VerilogFmtArg::STRING;
 			arg.str = node_arg->bitsAsConst().decode_string();
@@ -162,10 +166,10 @@ Fmt AstNode::processFormat(int stage, bool sformat_like, int default_base, size_
 			arg.sig = node_arg->bitsAsConst();
 			arg.signed_ = node_arg->is_signed;
 		} else if (may_fail) {
-			log_file_info(*location.begin.filename, location.begin.line, "Skipping system task `%s' with non-constant argument at position %zu.\n", str, index + 1);
+			log_file_info(arg.src, "Skipping system task `%s' with non-constant argument at position %zu.\n", str, index + 1);
 			return Fmt();
 		} else {
-			log_file_error(*location.begin.filename, location.begin.line, "Failed to evaluate system task `%s' with non-constant argument at position %zu.\n", str, index + 1);
+			log_file_error(arg.src, "Failed to evaluate system task `%s' with non-constant argument at position %zu.\n", str, index + 1);
 		}
 		args.push_back(arg);
 	}
@@ -214,7 +218,7 @@ void AstNode::annotateTypedEnums(AstNode *template_node)
 			} else {
 				log_error("enum_item children size==%zu, expected 1 or 2 for %s (%s)\n",
 						  (size_t) enum_item->children.size(),
-						  enum_item->str.c_str(), enum_node->str.c_str()
+						  enum_item->str, enum_node->str
 				);
 			}
 			//start building attribute string
@@ -222,8 +226,8 @@ void AstNode::annotateTypedEnums(AstNode *template_node)
 			//get enum item value
 			if(enum_item->children[0]->type != AST_CONSTANT){
 				log_error("expected const, got %s for %s (%s)\n",
-						  type2str(enum_item->children[0]->type).c_str(),
-						  enum_item->str.c_str(), enum_node->str.c_str()
+						  type2str(enum_item->children[0]->type),
+						  enum_item->str, enum_node->str
 						);
 			}
 			RTLIL::Const val = enum_item->children[0]->bitsAsConst(width, is_signed);
@@ -267,6 +271,157 @@ static int add_dimension(AstNode *node, AstNode *rnode)
 [[noreturn]] static void struct_array_packing_error(AstNode *node)
 {
 	node->input_error("Unpacked array in packed struct/union member %s\n", node->str);
+}
+
+static bool collect_lhs_members(AstNode *node, std::vector<AstNode *> &members, pool<const AstNode *> &targets)
+{
+	if (node->type == AST_CONCAT) {
+		const auto start = members.size();
+		bool split = false;
+		for (auto &child : node->children)
+			split |= collect_lhs_members(child.get(), members, targets);
+		if (split)
+			return true;
+		// Keep the static group intact, but remember its targets for index reads in other groups.
+		members.resize(start);
+	}
+	members.push_back(node);
+	if (node->type != AST_IDENTIFIER)
+		return false;
+	if (node->id2ast)
+		targets.insert(node->id2ast);
+	const bool memory = node->id2ast && node->id2ast->type == AST_MEMORY;
+	const bool dynamic_range = !node->children.empty() && !node->children[0]->range_valid;
+	return memory || dynamic_range;
+}
+
+static bool save_lhs_index_reads(std::unique_ptr<AstNode> &expr, const pool<const AstNode *> &targets, AstNode &block)
+{
+	if ((expr->type == AST_IDENTIFIER || expr->type == AST_MEMRD) && targets.count(expr->id2ast)) {
+		int width;
+		bool is_signed;
+		expr->detectSignWidth(width, is_signed);
+		auto saved = block.mktemp_logic(block.location, "$splitcmplxassign$index$", current_ast_mod, true, width - 1, 0, is_signed);
+		block.children.push_back(std::make_unique<AstNode>(block.location, AST_ASSIGN_EQ, saved->clone(), std::move(expr)));
+		expr = std::move(saved);
+		return true;
+	}
+	bool changed = false;
+	for (auto &child : expr->children)
+		changed |= save_lhs_index_reads(child, targets, block);
+	return changed;
+}
+
+// Check if node is an unexpanded array reference (AST_IDENTIFIER -> AST_MEMORY without indexing)
+static bool is_unexpanded_array_ref(AstNode *node)
+{
+	if (node->type != AST_IDENTIFIER)
+		return false;
+	if (node->id2ast == nullptr || node->id2ast->type != AST_MEMORY)
+		return false;
+	// No indexing children = whole array reference
+	return node->children.empty();
+}
+
+// Check if two memories have compatible unpacked dimensions for array assignment
+static bool arrays_have_compatible_dims(AstNode *mem_a, AstNode *mem_b)
+{
+	if (mem_a->unpacked_dimensions != mem_b->unpacked_dimensions)
+		return false;
+	for (int i = 0; i < mem_a->unpacked_dimensions; i++) {
+		if (mem_a->dimensions[i].range_width != mem_b->dimensions[i].range_width)
+			return false;
+	}
+	// Also check packed dimensions (element width)
+	int a_width, a_size, a_bits;
+	int b_width, b_size, b_bits;
+	mem_a->meminfo(a_width, a_size, a_bits);
+	mem_b->meminfo(b_width, b_size, b_bits);
+	return a_width == b_width;
+}
+
+// Check if mem_b matches mem_a's unpacked dimensions starting at first_dim.
+static bool arrays_have_compatible_dims_from(AstNode *mem_a, int first_dim, AstNode *mem_b)
+{
+	if (mem_b->unpacked_dimensions != mem_a->unpacked_dimensions - first_dim)
+		return false;
+	for (int i = 0; i < mem_b->unpacked_dimensions; i++) {
+		if (mem_a->dimensions[first_dim + i].range_width != mem_b->dimensions[i].range_width)
+			return false;
+	}
+	// Also check packed dimensions (element width)
+	int a_width, a_size, a_bits;
+	int b_width, b_size, b_bits;
+	mem_a->meminfo(a_width, a_size, a_bits);
+	mem_b->meminfo(b_width, b_size, b_bits);
+	return a_width == b_width;
+}
+
+// Convert per-dimension element positions to declared index values.
+// Position 0 is the first declared element for each unpacked dimension.
+static std::vector<int> array_indices_from_position(AstNode *mem, const std::vector<int> &position)
+{
+	int num_dims = mem->unpacked_dimensions;
+	log_assert(GetSize(position) == num_dims);
+
+	std::vector<int> indices(num_dims);
+	for (int d = 0; d < num_dims; d++) {
+		const dimension_t &dim = mem->dimensions[d];
+		indices[d] = dim.index(dim.range_width - 1 - position[d]);
+	}
+	return indices;
+}
+
+// Convert per-dimension element positions to a flattened, 1D array position.
+// This reproduces all the quirks of array flattening wrt. indexing. Oh well...
+static int flattened_array_index_from_position(AstNode *mem, const std::vector<int> &position)
+{
+	int num_dims = mem->unpacked_dimensions;
+	log_assert(GetSize(position) == num_dims);
+
+	int index = 0;
+	for (int d = 0; d < num_dims; d++) {
+		if (d > 0)
+			index *= mem->dimensions[d].range_width;
+		int width = mem->dimensions[d].range_width;
+		bool swap = mem->dimensions[d].range_swapped || num_dims > 1;
+		index += swap ? position[d] : width - position[d] - 1;
+	}
+
+	return index;
+}
+
+// Generate all element positions for a multi-dimensional unpacked array and
+// call callback once for each combination.
+static void foreach_array_position(AstNode *mem, std::function<void(const std::vector<int>&)> callback)
+{
+	int num_dims = mem->unpacked_dimensions;
+	if (num_dims == 0) {
+		callback({});
+		return;
+	}
+
+	std::vector<int> position(num_dims, 0);
+	std::vector<int> sizes(num_dims);
+
+	for (int d = 0; d < num_dims; d++)
+		sizes[d] = mem->dimensions[d].range_width;
+
+	// Iterate through all position combinations (rightmost dimension fastest).
+	while (true) {
+		callback(position);
+
+		int d = num_dims - 1;
+		while (d >= 0) {
+			position[d]++;
+			if (position[d] < sizes[d])
+				break;
+			position[d] = 0;
+			d--;
+		}
+		if (d < 0)
+			break;
+	}
 }
 
 static int size_packed_struct(AstNode *snode, int base_offset)
@@ -595,17 +750,32 @@ static std::string prefix_id(const std::string &prefix, const std::string &str)
 
 // direct access to this global should be limited to the following two functions
 static const RTLIL::Design *simplify_design_context = nullptr;
+static dict<std::string, RTLIL::IdString> simplify_design_modules;
+static size_t simplify_design_modules_size = 0;
 
 void AST::set_simplify_design_context(const RTLIL::Design *design)
 {
 	log_assert(!simplify_design_context || !design);
 	simplify_design_context = design;
+	simplify_design_modules.clear();
+	simplify_design_modules_size = 0;
 }
 
 // lookup the module with the given name in the current design context
 static const RTLIL::Module* lookup_module(const std::string &name)
 {
-	return simplify_design_context->module(name);
+	const RTLIL::Design *design = simplify_design_context;
+	if (const RTLIL::Module *module = design->module(name))
+		return module;
+
+	if (simplify_design_modules_size != design->modules_.size()) {
+		simplify_design_modules.clear();
+		for (const auto &it : design->modules_)
+			simplify_design_modules[design->twines().str(it.first)] = it.first;
+		simplify_design_modules_size = design->modules_.size();
+	}
+	auto it = simplify_design_modules.find(name);
+	return it == simplify_design_modules.end() ? nullptr : design->module(it->second);
 }
 
 const RTLIL::Module* AstNode::lookup_cell_module()
@@ -643,7 +813,8 @@ const RTLIL::Module* AstNode::lookup_cell_module()
 
 		if (child->str.empty() && para_counter >= module->avail_parameters.size())
 			return nullptr; // let hierarchy handle this error
-		IdString paraname = child->str.empty() ? module->avail_parameters[para_counter++] : child->str;
+		IdString paraname = child->str.empty() ? module->avail_parameters[para_counter++]
+				: module->twines().add(child->str);
 
 		const AstNode *value = child->children[0].get();
 		if (value->type != AST_REALVALUE && value->type != AST_CONSTANT)
@@ -652,11 +823,11 @@ const RTLIL::Module* AstNode::lookup_cell_module()
 	}
 
 	// put the parameters in order and generate the derived module name
-	std::vector<std::pair<RTLIL::IdString, RTLIL::Const>> named_parameters;
+	std::vector<std::pair<std::string, RTLIL::Const>> named_parameters;
 	for (RTLIL::IdString param : module->avail_parameters) {
 		auto it = cell_params_map.find(param);
 		if (it != cell_params_map.end())
-			named_parameters.emplace_back(it->first, it->second);
+			named_parameters.emplace_back(module->twines().str(it->first), it->second);
 	}
 	std::string modname = celltype->str;
 	if (cell_params_map.size()) // not named_parameters to cover hierarchical defparams
@@ -837,6 +1008,19 @@ static void mark_auto_nosync(AstNode *block, const AstNode *wire)
 	block->set_attribute(auto_nosync_prefix + wire->str, AstNode::mkconst_int(block->location, 1, false));
 }
 
+static void remap_id2ast(AstNode *node, const dict<AstNode*, AstNode*, hashlib::hash_ptr_ops> &remap)
+{
+	if (node->id2ast) {
+		auto it = remap.find(node->id2ast);
+		if (it != remap.end())
+			node->id2ast = it->second;
+	}
+	for (auto &child : node->children)
+		remap_id2ast(child.get(), remap);
+	for (auto &[_, attr] : node->attributes)
+		remap_id2ast(attr.get(), remap);
+}
+
 // block names can be prefixed with an explicit scope during elaboration
 static bool is_autonamed_block(const std::string &str) {
 	size_t last_dot = str.rfind('.');
@@ -853,8 +1037,9 @@ static void check_auto_nosync(AstNode *node)
 {
 	std::vector<RTLIL::IdString> attrs_to_drop;
 	for (const auto& elem : node->attributes) {
+		std::string attr_str = attr_name_str(elem.first);
 		// skip attributes that don't begin with the prefix
-		if (elem.first.compare(0, auto_nosync_prefix.size(),
+		if (attr_str.compare(0, auto_nosync_prefix.size(),
 					auto_nosync_prefix.c_str()))
 			continue;
 
@@ -862,7 +1047,7 @@ static void check_auto_nosync(AstNode *node)
 		attrs_to_drop.push_back(elem.first);
 
 		// find the wire based on the attribute
-		std::string wire_name = elem.first.substr(auto_nosync_prefix.size());
+		std::string wire_name = attr_str.substr(auto_nosync_prefix.size());
 		auto it = current_scope.find(wire_name);
 		if (it == current_scope.end())
 			continue;
@@ -879,8 +1064,8 @@ static void check_auto_nosync(AstNode *node)
 	}
 
 	// remove the attributes we've "consumed"
-	for (RTLIL::IdString str : attrs_to_drop) {
-		auto it = node->attributes.find(str);
+	for (IdString id : attrs_to_drop) {
+		auto it = node->attributes.find(id);
 		node->attributes.erase(it);
 	}
 
@@ -958,7 +1143,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 
 #if 0
 	log("-------------\n");
-	log("AST simplify[%d] depth %d at %s:%d on %s %p:\n", stage, recursion_counter, location.begin.filename, location.begin.line, type2str(type), this);
+	log("AST simplify[%d] depth %d at %s on %s %p:\n", stage, recursion_counter, location.to_string(), type2str(type), this);
 	log("const_fold=%d, stage=%d, width_hint=%d, sign_hint=%d\n",
 			int(const_fold), int(stage), int(width_hint), int(sign_hint));
 	// dumpAst(nullptr, "> ");
@@ -1079,7 +1264,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	// note that $display, $finish, and $stop are used for synthesis-time DRC so they're not in this list
 	if ((type == AST_FCALL || type == AST_TCALL) && (str == "$strobe" || str == "$monitor" || str == "$time" ||
 			str == "$dumpfile" || str == "$dumpvars" || str == "$dumpon" || str == "$dumpoff" || str == "$dumpall")) {
-		log_file_warning(*location.begin.filename, location.begin.line, "Ignoring call to system %s %s.\n", type == AST_FCALL ? "function" : "task", str);
+		log_file_warning(location.to_loc(), "Ignoring call to system %s %s.\n", type == AST_FCALL ? "function" : "task", str);
 		delete_children();
 		str = std::string();
 	}
@@ -1089,7 +1274,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		 str == "$write"   || str == "$writeb"   || str == "$writeh"   || str == "$writeo"))
 	{
 		if (!current_always) {
-			log_file_warning(*location.begin.filename, location.begin.line, "System task `%s' outside initial or always block is unsupported.\n", str);
+			log_file_warning(location.to_loc(), "System task `%s' outside initial or always block is unsupported.\n", str);
 			delete_children();
 			str = std::string();
 		} else {
@@ -1185,6 +1370,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				}
 			}
 		}
+		dict<AstNode*, AstNode*, hashlib::hash_ptr_ops> merged_wires = {};
+		std::vector<std::unique_ptr<AstNode>> erased_wires = {};
 		for (size_t i = 0; i < children.size(); i++) {
 			AstNode* node = children[i].get();
 
@@ -1239,6 +1426,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 					for (auto &it : node->attributes) {
 						first_node->set_attribute(it.first, it.second->clone());
 					}
+					merged_wires[node] = first_node;
+					erased_wires.push_back(std::move(children[i]));
 					children.erase(children.begin()+(i--));
 					did_something = true;
 					continue;
@@ -1267,8 +1456,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				}
 			}
 		}
+		if (!merged_wires.empty()) {
+			remap_id2ast(this, merged_wires);
+			erased_wires.clear();
+		}
 		for (size_t i = 0; i < children.size(); i++) {
-			auto& node = children[i];
+			AstNode *node = children[i].get();
 			if (node->type == AST_PARAMETER || node->type == AST_LOCALPARAM || node->type == AST_WIRE || node->type == AST_AUTOWIRE || node->type == AST_MEMORY || node->type == AST_TYPEDEF)
 				while (node->simplify(true, 1, -1, false))
 					did_something = true;
@@ -1375,14 +1568,20 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			module = lookup_cell_module();
 		if (module) {
 			size_t port_counter = 0;
+			dict<std::string, IdString> ports_by_name;
+			for (auto port : module->ports)
+				ports_by_name[module->twines().str(port)] = port;
 			for (auto& child : children) {
 				if (child->type != AST_ARGUMENT)
 					continue;
 
 				// determine the full name of port this argument is connected to
 				RTLIL::IdString port_name;
-				if (child->str.size())
-					port_name = child->str;
+				if (child->str.size()) {
+					auto it = ports_by_name.find(child->str);
+					if (it != ports_by_name.end())
+						port_name = it->second;
+				}
 				else {
 					if (port_counter >= module->ports.size())
 						input_error("Cell instance has more ports than the module!\n");
@@ -1393,7 +1592,9 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				const RTLIL::Wire *ref = module->wire(port_name);
 				if (ref == nullptr)
 					input_error("Cell instance refers to port %s which does not exist in module %s!.\n",
-							log_id(port_name), log_id(module->name));
+							child->str.size() ? RTLIL::unescape_id(child->str)
+									: module->twines().unescaped_str(port_name),
+							module->name.unescape());
 
 				// select the argument, if present
 				log_assert(child->children.size() <= 1);
@@ -1418,7 +1619,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 
 				// create the indirection wire
 				std::stringstream sstr;
-				sstr << "$indirect$" << ref->name.c_str() << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+				sstr << "$indirect$" << ref->name.str() << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx();
 				std::string tmp_str = sstr.str();
 				add_wire_for_ref(location, ref, tmp_str);
 
@@ -1547,6 +1748,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 
 	case AST_PARAMETER:
 	case AST_LOCALPARAM:
+		if (children.empty() || (children.size() == 1 && (children[0]->type == AST_RANGE || children[0]->type == AST_WIRETYPE)))
+			input_error("Parameter `%s' has no default value and has not been overridden!\n", str);
 		// if parameter is implicit type which is the typename of a struct or union,
 		// save information about struct in wiretype attribute
 		if (children[0]->type == AST_IDENTIFIER && current_scope.count(children[0]->str) > 0) {
@@ -1582,6 +1785,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		break;
 
 	case AST_CAST_SIZE: {
+		bool is_type_cast = children[0]->type == AST_WIRE;
 		if (children[0]->type == AST_WIRE) {
 			int width = 1;
 			std::unique_ptr<AstNode> node;
@@ -1612,7 +1816,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 					if (template_node->children.size() > 0 && template_node->children[0]->type == AST_RANGE)
 						width = range_width(this, template_node->children[0].get());
 					child->delete_children();
-					node = mkconst_int(child->location, width, true);
+					node = mkconst_int(child->location, width, template_node->is_signed);
 					break;
 				}
 
@@ -1620,7 +1824,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				case AST_UNION: {
 					child->delete_children();
 					width = size_packed_struct(template_node, 0);
-					node = mkconst_int(child->location, width, false);
+					node = mkconst_int(child->location, width, template_node->is_signed);
 					break;
 				}
 
@@ -1633,11 +1837,38 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			children.insert(children.begin(), std::move(node));
 		}
 
+		while (!children[0]->basic_prep && children[0]->simplify(true, stage, -1, false))
+			did_something = true;
+		if (children[0]->type == AST_CONSTANT) {
+			while (!children[1]->basic_prep && children[1]->simplify(false, stage, -1, false))
+				did_something = true;
+			children[1]->detectSignWidth(width_hint, sign_hint);
+			width_hint = max(width_hint, children[0]->bitsAsConst().as_int());
+			child_0_is_self_determined = true;
+			reset_width_after_children = true;
+		} else
+			children_are_self_determined = true;
+
 		detect_width_simple = true;
-		children_are_self_determined = true;
+		// if is typecast, grab signedness from the signedness of the type
+		if (is_type_cast) {
+			type = children[0]->is_signed ? AST_TO_SIGNED : AST_TO_UNSIGNED;
+			auto cast = std::make_unique<AstNode>(location, AST_CAST_SIZE);
+			cast->children.swap(children);
+			children.push_back(std::move(cast));
+			fixup_hierarchy_flags();
+			children_are_self_determined = true;
+			did_something = true;
+		}
 		break;
 	}
-
+	// case items in a switch statement
+	case AST_COND: {
+		child_0_is_self_determined = false; // child 0 gets its size from width / sign hint of the parent case statement
+		child_1_is_self_determined = true;  // child 1 (can be a block) does what it wants
+		reset_width_after_children = true;  // continues to next cond, so must reset width / sign
+		break;
+	}
 	case AST_TO_BITS:
 	case AST_TO_SIGNED:
 	case AST_TO_UNSIGNED:
@@ -1651,6 +1882,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	case AST_REDUCE_BOOL:
 		detect_width_simple = true;
 		children_are_self_determined = true;
+		break;
+
+	case AST_ASSIGN_PATTERN:
+		// Assignment pattern elements are context-determined by the target element type.
+		// Keep child width context intact until whole-array assignment expansion creates scalar assignments.
+		detect_width_simple = true;
 		break;
 
 	case AST_NEG:
@@ -1764,17 +2001,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		}
 	}
 
-	if (type == AST_CONDX && children.size() > 0 && children.at(0)->type == AST_CONSTANT) {
-		for (auto &bit : children.at(0)->bits)
-			if (bit == State::Sz || bit == State::Sx)
-				bit = State::Sa;
-	}
-
-	if (type == AST_CONDZ && children.size() > 0 && children.at(0)->type == AST_CONSTANT) {
-		for (auto &bit : children.at(0)->bits)
-			if (bit == State::Sz)
-				bit = State::Sa;
-	}
+	if (type == AST_CONDX || type == AST_CONDZ)
+		for (auto &child : children)
+			if (child->type == AST_CONSTANT)
+				for (auto &bit : child->bits)
+					if (bit == State::Sz || (type == AST_CONDX && bit == State::Sx))
+						bit = State::Sa;
 
 	if (const_fold && type == AST_CASE)
 	{
@@ -1822,7 +2054,20 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		backup_memwr_visible = current_memwr_visible;
 		final_memwr_visible = current_memwr_visible;
 	}
-
+	// check for local objects in unnamed block
+	if (type == AST_BLOCK && str.empty())
+	{
+		for (size_t i = 0; i < children.size(); i++)
+			if (children[i]->type == AST_WIRE || children[i]->type == AST_MEMORY || children[i]->type == AST_PARAMETER || children[i]->type == AST_LOCALPARAM || children[i]->type == AST_TYPEDEF)
+			{
+				string errmsg = "";
+				if (flag_sv)
+					errmsg = "requires explicit begin-end wrap";
+				else
+					errmsg = "is only supported in SystemVerilog mode";
+				children[i]->input_error("Local declaration in unnamed block %s!\n", errmsg);
+			}
+	}
 	// simplify all children first
 	// (iterate by index as e.g. auto wires can add new children in the process)
 	for (size_t i = 0; i < children.size(); i++) {
@@ -1869,6 +2114,18 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				width_hint_here = -1, sign_hint_here = false;
 			if (children_are_self_determined)
 				width_hint_here = -1, sign_hint_here = false;
+			if (type == AST_ASSIGN_PATTERN) {
+				// It's unlikely for this simplify to run, but just to be sure
+				while (!children[i]->basic_prep && children[i]->simplify(false, stage, -1, false))
+					did_something = true;
+				// Undo signedness inheritance of the children from the parent AST_ASSIGN_PATTERN
+				// but widen as needed
+				int child_width_hint;
+				bool child_sign_hint;
+				children[i]->detectSignWidth(child_width_hint, child_sign_hint);
+				width_hint_here = max(width_hint, child_width_hint);
+				sign_hint_here = child_sign_hint;
+			}
 			did_something_here = children[i]->simplify(const_fold_here, stage, width_hint_here, sign_hint_here);
 			if (did_something_here)
 				did_something = true;
@@ -2257,7 +2514,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			int width = std::abs(children[1]->range_left - children[1]->range_right) + 1;
 			if (children[0]->type == AST_REALVALUE) {
 				RTLIL::Const constvalue = children[0]->realAsConst(width);
-				log_file_warning(*location.begin.filename, location.begin.line, "converting real value %e to binary %s.\n",
+				log_file_warning(location.to_loc(), "converting real value %e to binary %s.\n",
 						children[0]->realvalue, log_signal(constvalue));
 				children[0] = mkconst_bits(location, constvalue.to_bits(), sign_hint);
 				fixup_hierarchy_flags();
@@ -2403,7 +2660,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			std::swap(data_range_left, data_range_right);
 
 		std::stringstream sstr;
-		sstr << "$mem2bits$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+		sstr << "$mem2bits$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx();
 		std::string wire_id = sstr.str();
 
 		auto wire_owned = std::make_unique<AstNode>(location, AST_WIRE, std::make_unique<AstNode>(location, AST_RANGE, mkconst_int(location, data_range_left, true), mkconst_int(location, data_range_right, true)));
@@ -2514,21 +2771,27 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			input_error("Right hand side of 1st expression of %s for-loop is not constant!\n", loop_type_str);
 
 		auto resolved = current_scope.at(init_ast->children[0]->str);
-		if (resolved->range_valid) {
-			int const_size = varbuf->range_left - varbuf->range_right;
-			int resolved_size = resolved->range_left - resolved->range_right;
-			if (const_size < resolved_size) {
-				for (int i = const_size; i < resolved_size; i++)
-					varbuf->bits.push_back(resolved->is_signed ? varbuf->bits.back() : State::S0);
-				varbuf->range_left = resolved->range_left;
-				varbuf->range_right = resolved->range_right;
-				varbuf->range_swapped = resolved->range_swapped;
-				varbuf->range_valid = resolved->range_valid;
+		auto apply_loop_var_type = [&resolved](std::unique_ptr<AstNode> &value) {
+			if (resolved->range_valid) {
+				int const_size = value->range_left - value->range_right;
+				int resolved_size = resolved->range_left - resolved->range_right;
+				if (const_size < resolved_size) {
+					for (int i = const_size; i < resolved_size; i++)
+						value->bits.push_back(resolved->is_signed ? value->bits.back() : State::S0);
+					value->range_left = resolved->range_left;
+					value->range_right = resolved->range_right;
+					value->range_swapped = resolved->range_swapped;
+					value->range_valid = resolved->range_valid;
+				}
 			}
-		}
+			value->is_signed = resolved->is_signed;
+		};
+
+		apply_loop_var_type(varbuf);
 
 		varbuf = std::make_unique<AstNode>(location, AST_LOCALPARAM, std::move(varbuf));
 		varbuf->str = init_ast->children[0]->str;
+		varbuf->is_signed = resolved->is_signed;
 
 		AstNode *backup_scope_varbuf = current_scope[varbuf->str];
 		current_scope[varbuf->str] = varbuf.get();
@@ -2563,6 +2826,10 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			log_assert(body_ast->type == AST_GENBLOCK || body_ast->type == AST_BLOCK);
 			log_assert(!body_ast->str.empty());
 			buf = body_ast->clone();
+
+			if (index > flag_unroll_limit) {
+				input_error("loop variable %s exceeds unroll limit %d\n", varbuf->str.c_str(), flag_unroll_limit);
+			}
 
 			std::stringstream sstr;
 			sstr << buf->str << "[" << index << "].";
@@ -2603,6 +2870,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			if (buf->type != AST_CONSTANT)
 				input_error("Right hand side of 3rd expression of %s for-loop is not constant (%s)!\n", loop_type_str, type2str(buf->type));
 
+			apply_loop_var_type(buf);
 			varbuf->children[0] = std::move(buf);
 		}
 
@@ -2617,16 +2885,6 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		did_something = true;
 	}
 
-	// check for local objects in unnamed block
-	if (type == AST_BLOCK && str.empty())
-	{
-		for (size_t i = 0; i < children.size(); i++)
-			if (children[i]->type == AST_WIRE || children[i]->type == AST_MEMORY || children[i]->type == AST_PARAMETER || children[i]->type == AST_LOCALPARAM || children[i]->type == AST_TYPEDEF)
-			{
-				log_assert(!sv_mode_but_global_and_used_for_literally_one_condition);
-				children[i]->input_error("Local declaration in unnamed block is only supported in SystemVerilog mode!\n");
-			}
-	}
 
 	// transform block with name
 	if (type == AST_BLOCK && !str.empty())
@@ -2678,9 +2936,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	{
 		auto buf = children[0]->clone();
 		while (buf->simplify(true, stage, width_hint, sign_hint)) { }
-		if (buf->type != AST_CONSTANT) {
-			// for (auto f : log_files)
-			// 	dumpAst(f, "verilog-ast> ");
+		if (!buf->isConst()) {
+			//logger().for_each_sink([&](LogSink &sink) {
+			//	FILE *f = sink.file_handle();
+			//	if (f)
+			//		dumpAst(f, "verilog-ast> ");
+			//});
 			input_error("Condition for generate if is not constant!\n");
 		}
 		if (buf->asBool() != 0) {
@@ -2716,8 +2977,11 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		auto buf = children[0]->clone();
 		while (buf->simplify(true, stage, width_hint, sign_hint)) { }
 		if (buf->type != AST_CONSTANT) {
-			// for (auto f : log_files)
-			// 	dumpAst(f, "verilog-ast> ");
+			//logger().for_each_sink([&](LogSink &sink) {
+			//	FILE *f = sink.file_handle();
+			//	if (f)
+			//		dumpAst(f, "verilog-ast> ");
+			//});
 			input_error("Condition for generate case is not constant!\n");
 		}
 
@@ -2750,8 +3014,11 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				buf->set_in_param_flag(true);
 				while (buf->simplify(true, stage, width_hint, sign_hint)) { }
 				if (buf->type != AST_CONSTANT) {
-					// for (auto f : log_files)
-					// 	dumpAst(f, "verilog-ast> ");
+					//logger().for_each_sink([&](LogSink &sink) {
+					//	FILE *f = sink.file_handle();
+					//	if (f)
+					//		dumpAst(f, "verilog-ast> ");
+					//});
 					input_error("Expression in generate case is not constant!\n");
 				}
 
@@ -3145,7 +3412,7 @@ skip_dynamic_range_lvalue_expansion:;
 	if (stage > 1 && type == AST_IDENTIFIER && id2ast != nullptr && id2ast->type == AST_MEMORY && !in_lvalue &&
 			children.size() == 1 && children[0]->type == AST_RANGE && children[0]->children.size() == 1) {
 		if (integer < (unsigned)id2ast->unpacked_dimensions)
-			input_error("Insufficient number of array indices for %s.\n", log_id(str));
+			input_error("Insufficient number of array indices for %s.\n", RTLIL::unescape_id(str));
 		newNode = std::make_unique<AstNode>(location, AST_MEMRD, children[0]->children[0]->clone());
 		newNode->str = str;
 		newNode->id2ast = id2ast;
@@ -3155,20 +3422,14 @@ skip_dynamic_range_lvalue_expansion:;
 	// assignment with nontrivial member in left-hand concat expression -> split assignment
 	if ((type == AST_ASSIGN_EQ || type == AST_ASSIGN_LE) && children[0]->type == AST_CONCAT && width_hint > 0)
 	{
-		bool found_nontrivial_member = false;
-
-		for (auto& child : children[0]->children) {
-			if (child->type == AST_IDENTIFIER && child->id2ast != nullptr && child->id2ast->type == AST_MEMORY)
-				found_nontrivial_member = true;
-		}
-
-		if (found_nontrivial_member)
-		{
+		std::vector<AstNode *> members;
+		pool<const AstNode *> targets;
+		if (collect_lhs_members(children[0].get(), members, targets)) {
 			newNode = std::make_unique<AstNode>(location, AST_BLOCK);
 
 			auto wire_tmp_owned = std::make_unique<AstNode>(location, AST_WIRE, std::make_unique<AstNode>(location, AST_RANGE, mkconst_int(location, width_hint-1, true), mkconst_int(location, 0, true)));
 			auto wire_tmp = wire_tmp_owned.get();
-			wire_tmp->str = stringf("$splitcmplxassign$%s:%d$%d", RTLIL::encode_filename(*location.begin.filename), location.begin.line, autoidx++);
+			wire_tmp->str = stringf("$splitcmplxassign$%s:%d$%d", RTLIL::encode_filename(*location.begin.filename), location.begin.line, ast_autoidx());
 			current_scope[wire_tmp->str] = wire_tmp;
 			current_ast_mod->children.push_back(std::move(wire_tmp_owned));
 			wire_tmp->set_attribute(ID::nosync, AstNode::mkconst_int(location, 1, false));
@@ -3182,18 +3443,297 @@ skip_dynamic_range_lvalue_expansion:;
 			newNode->children.push_back(std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::move(wire_tmp_id_owned), children[1]->clone()));
 			newNode->children.back()->was_checked = true;
 
+			std::vector<std::unique_ptr<AstNode>> writes;
 			int cursor = 0;
-			for (auto& child : children[0]->children)
-			{
+			for (auto *member : members) {
 				int child_width_hint = -1;
 				bool child_sign_hint = true;
-				child->detectSignWidth(child_width_hint, child_sign_hint);
+				member->detectSignWidth(child_width_hint, child_sign_hint);
+
+				auto lvalue = member->clone();
+				if (type == AST_ASSIGN_EQ && lvalue->type == AST_IDENTIFIER) {
+					for (auto &range : lvalue->children) {
+						if (range->type != AST_RANGE || range->range_valid)
+							continue;
+
+						int range_width;
+						if (!try_determine_range_width(range.get(), range_width))
+							input_error("Unsupported expression on dynamic range select on signal `%s'!\n", lvalue->str);
+
+						auto &index = range->children.back();
+						if (save_lhs_index_reads(index, targets, *newNode) && range->children.size() == 2)
+							range->children[0] = std::make_unique<AstNode>(location, AST_ADD, index->clone(),
+												       mkconst_int(location, range_width - 1, true));
+					}
+				}
 
 				auto rhs = wire_tmp_id->clone();
 				rhs->children.push_back(std::make_unique<AstNode>(location, AST_RANGE, AstNode::mkconst_int(location, cursor+child_width_hint-1, true), AstNode::mkconst_int(location, cursor, true)));
-				newNode->children.push_back(std::make_unique<AstNode>(location, type, child->clone(), std::move(rhs)));
+				writes.push_back(std::make_unique<AstNode>(location, type, std::move(lvalue), std::move(rhs)));
 
 				cursor += child_width_hint;
+			}
+			for (auto &write : writes)
+				newNode->children.push_back(std::move(write));
+
+			goto apply_newNode;
+		}
+	}
+
+	// Expand array assignment: arr_out = arr_in OR arr_out = cond ? arr_a : arr_b OR arr_out = '{a, b}
+	// Supports multi-dimensional unpacked arrays
+	if ((type == AST_ASSIGN_EQ || type == AST_ASSIGN_LE || type == AST_ASSIGN) &&
+	    is_unexpanded_array_ref(children[0].get()))
+	{
+		AstNode *lhs = children[0].get();
+		AstNode *rhs = children[1].get();
+		AstNode *lhs_mem = lhs->id2ast;
+
+		// Case 1: Direct array assignment (b = a)
+		bool is_direct_assign = is_unexpanded_array_ref(rhs);
+
+		// Case 2: Ternary array assignment (out = sel ? a : b)
+		bool is_ternary_assign = (rhs->type == AST_TERNARY &&
+		                          is_unexpanded_array_ref(rhs->children[1].get()) &&
+		                          is_unexpanded_array_ref(rhs->children[2].get()));
+
+		// Case 3: Positional assignment pattern (out = '{a, b})
+		bool is_pattern_assign = rhs->type == AST_ASSIGN_PATTERN;
+
+		if (is_direct_assign || is_ternary_assign || is_pattern_assign)
+		{
+			AstNode *direct_rhs_mem = nullptr;
+			AstNode *true_mem = nullptr;
+			AstNode *false_mem = nullptr;
+
+			int num_dims = lhs_mem->unpacked_dimensions;
+			int total_elements = 1;
+			for (int d = 0; d < num_dims; d++)
+				total_elements *= lhs_mem->dimensions[d].range_width;
+			int element_width, mem_size, addr_bits;
+			lhs_mem->meminfo(element_width, mem_size, addr_bits);
+			bool pattern_is_flat = false;
+
+			// Helper to add indices to an array identifier clone.
+			auto add_indices_to_id = [&](std::unique_ptr<AstNode> id, const std::vector<int>& indices) {
+				int indexed_dims = GetSize(indices);
+				if (indexed_dims == 1) {
+					// Single dimension: use AST_RANGE
+					id->children.push_back(std::make_unique<AstNode>(location, AST_RANGE,
+						mkconst_int(location, indices[0], true)));
+				} else {
+					// Multiple dimensions: use AST_MULTIRANGE
+					auto multirange = std::make_unique<AstNode>(location, AST_MULTIRANGE);
+					for (int idx : indices) {
+						multirange->children.push_back(std::make_unique<AstNode>(location, AST_RANGE,
+							mkconst_int(location, idx, true)));
+					}
+					id->children.push_back(std::move(multirange));
+				}
+				id->integer = indexed_dims;
+				// Reset basic_prep so multirange gets resolved during subsequent simplify passes
+				id->basic_prep = false;
+				return id;
+			};
+
+			auto add_position_to_id = [&](std::unique_ptr<AstNode> id, AstNode *mem, const std::vector<int>& position) {
+				return add_indices_to_id(std::move(id), array_indices_from_position(mem, position));
+			};
+
+			// Validate nested assignment pattern shape against unpacked dimensions.
+			std::function<void(AstNode*, int)> validate_pattern_shape = [&](AstNode *pattern, int dim) {
+				log_assert(pattern->type == AST_ASSIGN_PATTERN);
+
+				int expected = lhs_mem->dimensions[dim].range_width;
+				if (GetSize(pattern->children) != expected)
+					input_error("Assignment pattern element count mismatch at dimension %d: got %d, expected %d\n",
+						dim + 1, GetSize(pattern->children), expected);
+
+				if (dim + 1 == num_dims)
+					return;
+
+				for (auto& child : pattern->children) {
+					if (child->type == AST_ASSIGN_PATTERN) {
+						validate_pattern_shape(child.get(), dim + 1);
+					} else if (is_unexpanded_array_ref(child.get()) &&
+							arrays_have_compatible_dims_from(lhs_mem, dim + 1, child->id2ast)) {
+						continue;
+					} else {
+						input_error("Nested assignment pattern or compatible array expression required for dimension %d\n", dim + 2);
+					}
+				}
+			};
+
+			// Select the assignment pattern element for an unpacked array position.
+			auto pattern_element_at_position = [&](const std::vector<int>& position, int flat_index) {
+				if (pattern_is_flat)
+					return rhs->children[flat_index]->clone();
+
+				AstNode *pattern = rhs;
+				for (int d = 0; d < num_dims; d++) {
+					log_assert(pattern->type == AST_ASSIGN_PATTERN);
+					AstNode *element = pattern->children[position[d]].get();
+
+					if (d + 1 == num_dims)
+						return element->clone();
+
+					if (element->type == AST_ASSIGN_PATTERN) {
+						pattern = element;
+					} else {
+						std::vector<int> subposition(position.begin() + d + 1, position.end());
+						return add_position_to_id(element->clone(), element->id2ast, subposition);
+					}
+				}
+				log_abort();
+			};
+
+			// Validate array compatibility
+			if (is_direct_assign) {
+				direct_rhs_mem = rhs->id2ast;
+				if (!arrays_have_compatible_dims(lhs_mem, direct_rhs_mem))
+					input_error("Array dimension mismatch in assignment\n");
+			} else if (is_ternary_assign) {
+				true_mem = rhs->children[1]->id2ast;
+				false_mem = rhs->children[2]->id2ast;
+				if (!arrays_have_compatible_dims(lhs_mem, true_mem) ||
+				    !arrays_have_compatible_dims(lhs_mem, false_mem))
+					input_error("Array dimension mismatch in ternary expression\n");
+			} else {
+				if (num_dims > 1 && GetSize(rhs->children) == lhs_mem->dimensions[0].range_width) {
+					validate_pattern_shape(rhs, 0);
+				} else if (num_dims == 1 && GetSize(rhs->children) == total_elements) {
+					pattern_is_flat = true;
+				} else {
+					if (num_dims > 1 && GetSize(rhs->children) == lhs_mem->dimensions[0].range_width)
+						validate_pattern_shape(rhs, 0);
+					int expected = num_dims > 1 ? lhs_mem->dimensions[0].range_width : total_elements;
+					input_error("Assignment pattern element count mismatch: got %d, expected %d\n", GetSize(rhs->children), expected);
+				}
+			}
+
+			// Build a single AST_MEMINIT if all elements have folded to constants before this point
+			bool use_meminit = is_pattern_assign && this->is_in_unconditional_init() && rhs->is_simple_const_expr();
+			vector<State> meminit_bits(total_elements * element_width);
+
+			if (use_meminit) {
+				int iter_idx = 0;
+
+				foreach_array_position(lhs_mem, [&](const std::vector<int>& position) {
+					if (!use_meminit)
+						return;
+
+					auto elem = pattern_element_at_position(position, iter_idx++);
+
+					if (!elem->isConst()) {
+						use_meminit = false;
+						return;
+					}
+
+					vector<State> bits = elem->valueAsConst(element_width).to_bits();
+					int linear_idx = element_width * flattened_array_index_from_position(lhs_mem, position);
+
+					for (int b = 0; b < element_width; b++)
+						meminit_bits[linear_idx + b] = bits[b];
+				});
+			}
+
+			if (use_meminit) {
+				int start = lhs_mem->unpacked_dimensions == 1
+					? lhs_mem->dimensions[0].range_right
+					: 0;
+
+				vector<State> en_bits(element_width, State::S1);
+				auto meminit_owned = std::make_unique<AstNode>(
+					location,
+					AST_MEMINIT,
+					AstNode::mkconst_int(location, start, false),
+					AstNode::mkconst_bits(location, meminit_bits, false),
+					AstNode::mkconst_bits(location, en_bits, false),
+					AstNode::mkconst_int(location, total_elements, false)
+				);
+
+				auto meminit = meminit_owned.get();
+				meminit->str = lhs_mem->str;
+				meminit->id2ast = lhs_mem;
+
+				current_ast_mod->children.push_back(std::move(meminit_owned));
+				newNode = std::make_unique<AstNode>(location, AST_BLOCK);
+			} else {
+				// Warn if array assignment expansion is large.
+				if (total_elements > 10000)
+					log_warning("Expanding array assignment with %d elements at %s, this may be slow.\n",
+						total_elements, location.to_string());
+
+				// Collect all assignments
+				std::vector<std::unique_ptr<AstNode>> assignments;
+				std::vector<std::unique_ptr<AstNode>> pattern_temp_assignments;
+
+				foreach_array_position(lhs_mem, [&](const std::vector<int>& position) {
+					auto lhs_idx = add_position_to_id(lhs->clone(), lhs_mem, position);
+
+					std::unique_ptr<AstNode> rhs_expr;
+					if (is_direct_assign) {
+						rhs_expr = add_position_to_id(rhs->clone(), direct_rhs_mem, position);
+					} else if (is_ternary_assign) {
+						// Ternary case
+						AstNode *cond = rhs->children[0].get();
+						AstNode *true_val = rhs->children[1].get();
+						AstNode *false_val = rhs->children[2].get();
+
+						auto true_idx = add_position_to_id(true_val->clone(), true_mem, position);
+						auto false_idx = add_position_to_id(false_val->clone(), false_mem, position);
+
+						rhs_expr = std::make_unique<AstNode>(location, AST_TERNARY,
+							cond->clone(), std::move(true_idx), std::move(false_idx));
+					} else {
+						auto pattern_rhs = pattern_element_at_position(position, GetSize(assignments));
+
+						if (type == AST_ASSIGN_EQ) {
+							auto wire_tmp_owned = std::make_unique<AstNode>(location, AST_WIRE,
+								std::make_unique<AstNode>(location, AST_RANGE,
+									mkconst_int(location, element_width - 1, true),
+									mkconst_int(location, 0, true)));
+							auto wire_tmp = wire_tmp_owned.get();
+							wire_tmp->str = stringf("$assignpattern$%s:%d$%d",
+								RTLIL::encode_filename(*location.begin.filename), location.begin.line, ast_autoidx());
+							current_scope[wire_tmp->str] = wire_tmp;
+							current_ast_mod->children.push_back(std::move(wire_tmp_owned));
+							wire_tmp->set_attribute(ID::nosync, AstNode::mkconst_int(location, 1, false));
+							while (wire_tmp->simplify(true, 1, -1, false)) { }
+							wire_tmp->is_logic = true;
+							wire_tmp->is_signed = lhs_mem->is_signed;
+
+							auto tmp_id = std::make_unique<AstNode>(location, AST_IDENTIFIER);
+							tmp_id->str = wire_tmp->str;
+							pattern_temp_assignments.push_back(std::make_unique<AstNode>(location, AST_ASSIGN_EQ,
+								tmp_id->clone(), std::move(pattern_rhs)));
+							rhs_expr = std::move(tmp_id);
+						} else {
+							rhs_expr = std::move(pattern_rhs);
+						}
+					}
+
+					auto assign = std::make_unique<AstNode>(location, type,
+						std::move(lhs_idx), std::move(rhs_expr));
+					assign->was_checked = true;
+					assignments.push_back(std::move(assign));
+				});
+
+				// For continuous assignments, add to module; for procedural, use block
+				if (type == AST_ASSIGN) {
+					// Add all but last to module
+					for (size_t i = 0; i + 1 < assignments.size(); i++)
+						current_ast_mod->children.push_back(std::move(assignments[i]));
+					// Last one replaces current node
+					newNode = std::move(assignments.back());
+				} else {
+					// Wrap in AST_BLOCK for procedural
+					newNode = std::make_unique<AstNode>(location, AST_BLOCK);
+					for (auto& assign : pattern_temp_assignments)
+						newNode->children.push_back(std::move(assign));
+					for (auto& assign : assignments)
+						newNode->children.push_back(std::move(assign));
+				}
 			}
 
 			goto apply_newNode;
@@ -3207,10 +3747,10 @@ skip_dynamic_range_lvalue_expansion:;
 			(children[0]->children.size() == 1 || children[0]->children.size() == 2) && children[0]->children[0]->type == AST_RANGE)
 	{
 		if (children[0]->integer < (unsigned)children[0]->id2ast->unpacked_dimensions)
-			input_error("Insufficient number of array indices for %s.\n", log_id(str));
+			input_error("Insufficient number of array indices for %s.\n", RTLIL::unescape_id(str));
 
 		std::stringstream sstr;
-		sstr << "$memwr$" << children[0]->str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+		sstr << "$memwr$" << children[0]->str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx();
 		std::string id_addr = sstr.str() + "_ADDR", id_data = sstr.str() + "_DATA", id_en = sstr.str() + "_EN";
 
 		int mem_width, mem_size, addr_bits;
@@ -3410,7 +3950,7 @@ skip_dynamic_range_lvalue_expansion:;
 		{
 			if (str == "\\$initstate")
 			{
-				int myidx = autoidx++;
+				int myidx = ast_autoidx();
 
 				auto wire_owned = std::make_unique<AstNode>(location, AST_WIRE);
 				auto* wire = wire_owned.get();
@@ -3472,7 +4012,7 @@ skip_dynamic_range_lvalue_expansion:;
 					goto apply_newNode;
 				}
 
-				int myidx = autoidx++;
+				int myidx = ast_autoidx();
 				AstNode* outreg = nullptr;
 
 				for (int i = 0; i < num_steps; i++)
@@ -3614,6 +4154,9 @@ skip_dynamic_range_lvalue_expansion:;
 					if (!id_ast)
 						input_error("Failed to resolve identifier %s for width detection!\n", buf->str);
 
+					if (id_ast->type == AST_AUTOWIRE)
+						log_file_warning(location.to_loc(), "Identifier `%s' is implicitly declared.\n", buf->str);
+
 					if (id_ast->type == AST_WIRE || id_ast->type == AST_MEMORY) {
 						// Check for item in packed struct / union
 						AstNode *item_node = buf->get_struct_member();
@@ -3713,7 +4256,10 @@ skip_dynamic_range_lvalue_expansion:;
 				}
 
 				if (str == "\\$rtoi") {
-					newNode = AstNode::mkconst_int(location, x, true);
+					if (!(x > -2147483649.0 && x < 2147483648.0))
+						log_file_warning(location.to_loc(), "$rtoi argument %e does not fit in a 32-bit integer.\n", x);
+					// Like most commercial tools, wrap a finite value and map infinity and NaN to 0.
+					newNode = AstNode::mkconst_int(location, std::isfinite(x) ? (int64_t)fmod(x, 4294967296.0) : 0, true);
 				} else {
 					newNode = std::make_unique<AstNode>(location, AST_REALVALUE);
 					if (str == "\\$ln")		 newNode->realvalue = ::log(x);
@@ -3803,6 +4349,8 @@ skip_dynamic_range_lvalue_expansion:;
 					newNode = std::make_unique<AstNode>(location, AST_ADD, std::move(newNode), std::move(or_node));
 				}
 
+				// $countbits and $countones return int (IEEE 1800-2017 20.9)
+				newNode = std::make_unique<AstNode>(location, AST_TO_SIGNED, std::move(newNode));
 				goto apply_newNode;
 			}
 
@@ -3913,24 +4461,7 @@ skip_dynamic_range_lvalue_expansion:;
 					finish_addr = int(node_addr->asInt(false));
 				}
 
-				bool unconditional_init = false;
-				if (current_always->type == AST_INITIAL) {
-					pool<AstNode*> queue;
-					log_assert(current_always->children[0]->type == AST_BLOCK);
-					queue.insert(current_always->children[0].get());
-					while (!unconditional_init && !queue.empty()) {
-						pool<AstNode*> next_queue;
-						for (auto& n : queue)
-						for (auto& c : n->children) {
-							if (c.get() == this)
-								unconditional_init = true;
-							next_queue.insert(c.get());
-						}
-						next_queue.swap(queue);
-					}
-				}
-
-				newNode = readmem(str == "\\$readmemh", node_filename->bitsAsConst().decode_string(), node_memory->id2ast, start_addr, finish_addr, unconditional_init);
+				newNode = readmem(str == "\\$readmemh", node_filename->bitsAsConst().decode_string(), node_memory->id2ast, start_addr, finish_addr, this->is_in_unconditional_init());
 				goto apply_newNode;
 			}
 
@@ -3942,7 +4473,7 @@ skip_dynamic_range_lvalue_expansion:;
 
 
 		std::stringstream sstr;
-		sstr << str << "$func$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++) << '.';
+		sstr << str << "$func$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx() << '.';
 		std::string prefix = sstr.str();
 
 		auto* decl = current_scope[str];
@@ -4033,13 +4564,15 @@ skip_dynamic_range_lvalue_expansion:;
 			cell->str = prefix.substr(0, GetSize(prefix)-1);
 			cell->children[0]->str = celltype;
 
-			for (auto& attr : decl->attributes)
-				if (attr.first.str().rfind("\\via_celltype_defparam_", 0) == 0)
+			for (auto& attr : decl->attributes) {
+				std::string attr_str = attr_name_str(attr.first);
+				if (attr_str.rfind("\\via_celltype_defparam_", 0) == 0)
 				{
 					auto cell_arg = std::make_unique<AstNode>(location, AST_PARASET, attr.second->clone());
-					cell_arg->str = RTLIL::escape_id(attr.first.substr(strlen("\\via_celltype_defparam_")));
+					cell_arg->str = RTLIL::escape_id(attr_str.substr(strlen("\\via_celltype_defparam_")));
 					cell->children.push_back(std::move(cell_arg));
 				}
+			}
 
 			for (auto& child : decl->children)
 				if (child->type == AST_WIRE && (child->is_input || child->is_output || (type == AST_FCALL && child->str == str)))
@@ -4275,6 +4808,9 @@ replace_fcall_later:;
 			if (children[0]->type == AST_CONSTANT) {
 				RTLIL::Const y = const_func(RTLIL::Const(children[0]->bits), dummy_arg, false, false, -1);
 				newNode = mkconst_bits(location, y.to_bits(), false);
+			} else
+			if (type == AST_REDUCE_BOOL && children[0]->type == AST_REALVALUE) {
+				newNode = mkconst_int(location, children[0]->asReal(sign_hint) != 0, false, 1);
 			}
 			break;
 		case AST_LOGIC_NOT:
@@ -4432,6 +4968,8 @@ replace_fcall_later:;
 		case AST_CAST_SIZE:
 			if (children.at(0)->type == AST_CONSTANT && children.at(1)->type == AST_CONSTANT) {
 				int width = children[0]->bitsAsConst().as_int();
+				if (width <= 0)
+					input_error("Static cast with zero or negative size!\n");
 				RTLIL::Const val;
 				if (children[1]->is_unsized)
 					val = children[1]->bitsAsUnsizedConst(width);
@@ -4458,6 +4996,8 @@ replace_fcall_later:;
 				tmp_bits.insert(tmp_bits.end(), children.at(1)->bits.begin(), children.at(1)->bits.end());
 			newNode = children.at(1)->is_string ? mkconst_str(location, tmp_bits) : mkconst_bits(location, tmp_bits, false);
 			break;
+		case AST_ASSIGN_PATTERN:
+			goto not_const;
 		default:
 		not_const:
 			break;
@@ -4702,6 +5242,11 @@ void AstNode::expand_genblock(const std::string &prefix)
 		case AST_TYPEDEF:
 		case AST_ENUM_ITEM:
 		case AST_GENVAR:
+		case AST_ASSERT:
+		case AST_ASSUME:
+		case AST_LIVE:
+		case AST_FAIR:
+		case AST_COVER:
 			prefix_node(child);
 			break;
 
@@ -4723,7 +5268,7 @@ void AstNode::expand_genblock(const std::string &prefix)
 			if (!child->str.empty() && prefix.size() > 0) {
 				bool is_resolved = false;
 				std::string identifier_str = child->str;
-				if (current_ast_mod != nullptr && identifier_str.compare(0, current_ast_mod->str.size(), current_ast_mod->str) == 0) {
+				if (current_ast_mod != nullptr && identifier_str.size() > current_ast_mod->str.size() && identifier_str.compare(0, current_ast_mod->str.size(), current_ast_mod->str) == 0) {
 					if (identifier_str.at(current_ast_mod->str.size()) == '.') {
 						identifier_str = '\\' + identifier_str.substr(current_ast_mod->str.size()+1, identifier_str.size());
 					}
@@ -4799,7 +5344,8 @@ void AstNode::expand_genblock(const std::string &prefix)
 					} else if (flag_autowire || identifier_str == "\\$global_clock") {
 						auto auto_wire = std::make_unique<AstNode>(child->location, AST_AUTOWIRE);
 						auto_wire->str = identifier_str;
-						children.push_back(std::move(auto_wire));
+						prefix_node(auto_wire.get());
+						current_ast_mod->children.push_back(std::move(auto_wire));
 					} else {
 						input_error("Identifier `%s' is implicitly declared and `default_nettype is set to none.\n", identifier_str.c_str());
 					}
@@ -4955,7 +5501,7 @@ void AstNode::mem2reg_as_needed_pass1(dict<AstNode*, pool<std::string>> &mem2reg
 		AstNode *mem = id2ast;
 
 		if (integer < (unsigned)mem->unpacked_dimensions)
-			input_error("Insufficient number of array indices for %s.\n", log_id(str));
+			input_error("Insufficient number of array indices for %s.\n", RTLIL::unescape_id(str));
 
 		// flag if used after blocking assignment (in same proc)
 		if ((proc_flags[mem] & AstNode::MEM2REG_FL_EQ1) && !(mem2reg_candidates[mem] & AstNode::MEM2REG_FL_EQ2)) {
@@ -5158,7 +5704,7 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			children[0]->children[0]->children[0]->type != AST_CONSTANT)
 	{
 		std::stringstream sstr;
-		sstr << "$mem2reg_wr$" << children[0]->str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+		sstr << "$mem2reg_wr$" << children[0]->str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx();
 		std::string id_addr = sstr.str() + "_ADDR", id_data = sstr.str() + "_DATA";
 
 		int mem_width, mem_size, addr_bits;
@@ -5277,7 +5823,7 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 		else
 		{
 			std::stringstream sstr;
-			sstr << "$mem2reg_rd$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+			sstr << "$mem2reg_rd$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << ast_autoidx();
 			std::string id_addr = sstr.str() + "_ADDR", id_data = sstr.str() + "_DATA";
 
 			int mem_width, mem_size, addr_bits;
@@ -5471,6 +6017,26 @@ bool AstNode::is_simple_const_expr()
 		if (!child->is_simple_const_expr())
 			return false;
 	return true;
+}
+
+bool AstNode::is_in_unconditional_init() {
+	if (current_always && current_always->type == AST_INITIAL) {
+		pool<AstNode*> queue;
+		log_assert(current_always->children[0]->type == AST_BLOCK);
+		queue.insert(current_always->children[0].get());
+		while (!queue.empty()) {
+			pool<AstNode*> next_queue;
+			for (auto& n : queue)
+			for (auto& c : n->children) {
+				if (c.get() == this)
+					return true;
+				next_queue.insert(c.get());
+			}
+			next_queue.swap(queue);
+		}
+	}
+
+	return false;
 }
 
 // helper function for AstNode::eval_const_function()
@@ -5679,7 +6245,7 @@ std::unique_ptr<AstNode> AstNode::eval_const_function(AstNode *fcall, bool must_
 			cond->set_in_param_flag(true);
 			while (cond->simplify(true, 1, -1, false)) { }
 
-			if (cond->type != AST_CONSTANT) {
+			if (!cond->isConst()) {
 				if (!must_succeed)
 					goto finished;
 				stmt->input_error("Non-constant expression in constant function\n%s: ... called from here.\n",
@@ -5898,5 +6464,4 @@ std::string AstNode::try_pop_module_prefix() const
 	}
 	return str;
 }
-
 YOSYS_NAMESPACE_END

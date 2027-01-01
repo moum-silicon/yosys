@@ -20,8 +20,9 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/transfer.h"
 #include "kernel/sigtools.h"
-#include <deque>
+#include "kernel/utils.h"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
@@ -34,6 +35,11 @@ struct OptBalanceTreeWorker {
 
 	// Counts of each cell type that are getting balanced
 	dict<IdString, int> cell_count;
+
+	// Per cell type netlist indexes, rebuilt for each balanced cell type
+	dict<SigSpec, Cell*> sig_to_driver;
+	pool<SigSpec> input_port_sigs;
+	pool<Cell*> consumed_cells;
 
 	// Check if cell is of the right type and has matching input/output widths
 	// Only allow cells with "natural" output widths (no truncation) to prevent
@@ -64,6 +70,22 @@ struct OptBalanceTreeWorker {
 		return y_width >= natural_width;
 	}
 
+	bool is_same_signedness(Cell *a, Cell *b) {
+		return a->getParam(ID::A_SIGNED).as_bool() == b->getParam(ID::A_SIGNED).as_bool();
+	}
+
+	// Get the driver of a cell input port if it continues the chain, else nullptr
+	Cell *chain_driver(Cell *cell, IdString port, IdString cell_type) {
+		auto sig = sigmap(cell->getPort(port));
+		Cell *drv = sig_to_driver[sig];
+		if (!drv || !is_right_type(drv, cell_type) || !is_same_signedness(drv, cell))
+			return nullptr;
+		for (auto bit : sig)
+			if (input_port_sigs.count(bit) && !consumed_cells.count(drv))
+				return nullptr;
+		return drv;
+	}
+
 	// Create a balanced binary tree from a vector of source signals
 	SigSpec create_balanced_tree(vector<SigSpec> &sources, IdString cell_type, Cell* cell) {
 		// Base case: if we have no sources, return an empty signal
@@ -73,15 +95,15 @@ struct OptBalanceTreeWorker {
 		// Base case: if we have only one source, return it
 		if (sources.size() == 1)
 			return sources[0];
-		
+
 		// Base case: if we have two sources, create a single cell
 		if (sources.size() == 2) {
 			// Create a new cell of the same type
 			Cell* new_cell = module->addCell(NEW_ID, cell_type);
-			
+
 			// Copy attributes from reference cell
-			new_cell->attributes = cell->attributes;
-			
+			copy_attributes(new_cell, cell);
+
 			// Create output wire
 			int out_width = cell->getParam(ID::Y_WIDTH).as_int();
 			if (cell_type == ID($add))
@@ -89,7 +111,7 @@ struct OptBalanceTreeWorker {
 			else if (cell_type == ID($mul))
 				out_width = sources[0].size() + sources[1].size();
 			Wire* out_wire = module->addWire(NEW_ID, out_width);
-			
+
 			// Connect ports and fix up parameters
 			new_cell->setPort(ID::A, sources[0]);
 			new_cell->setPort(ID::B, sources[1]);
@@ -97,26 +119,26 @@ struct OptBalanceTreeWorker {
 			new_cell->fixup_parameters();
 			new_cell->setParam(ID::A_SIGNED, cell->getParam(ID::A_SIGNED));
 			new_cell->setParam(ID::B_SIGNED, cell->getParam(ID::B_SIGNED));
-			
+
 			// Update count and return output wire
 			cell_count[cell_type]++;
 			return out_wire;
 		}
-		
+
 		// Recursive case: split sources into two groups and create subtrees
 		int mid = (sources.size() + 1) / 2;
 		vector<SigSpec> left_sources(sources.begin(), sources.begin() + mid);
 		vector<SigSpec> right_sources(sources.begin() + mid, sources.end());
-		
+
 		SigSpec left_tree = create_balanced_tree(left_sources, cell_type, cell);
 		SigSpec right_tree = create_balanced_tree(right_sources, cell_type, cell);
-		
+
 		// Create a cell to combine the two subtrees
 		Cell* new_cell = module->addCell(NEW_ID, cell_type);
-		
+
 		// Copy attributes from reference cell
-		new_cell->attributes = cell->attributes;
-		
+		copy_attributes(new_cell, cell);
+
 		// Create output wire
 		int out_width = cell->getParam(ID::Y_WIDTH).as_int();
 		if (cell_type == ID($add))
@@ -124,7 +146,7 @@ struct OptBalanceTreeWorker {
 		else if (cell_type == ID($mul))
 			out_width = left_tree.size() + right_tree.size();
 		Wire* out_wire = module->addWire(NEW_ID, out_width);
-		
+
 		// Connect ports and fix up parameters
 		new_cell->setPort(ID::A, left_tree);
 		new_cell->setPort(ID::B, right_tree);
@@ -132,7 +154,7 @@ struct OptBalanceTreeWorker {
 		new_cell->fixup_parameters();
 		new_cell->setParam(ID::A_SIGNED, cell->getParam(ID::A_SIGNED));
 		new_cell->setParam(ID::B_SIGNED, cell->getParam(ID::B_SIGNED));
-		
+
 		// Update count and return output wire
 		cell_count[cell_type]++;
 		return out_wire;
@@ -142,7 +164,7 @@ struct OptBalanceTreeWorker {
 		// Do for each cell type
 		for (auto cell_type : cell_types) {
 			// Index all of the nets in the module
-			dict<SigSpec, Cell*> sig_to_driver;
+			sig_to_driver.clear();
 			dict<SigSpec, pool<Cell*>> sig_to_sink;
 			for (auto cell : module->selected_cells())
 			{
@@ -162,7 +184,7 @@ struct OptBalanceTreeWorker {
 			}
 
 			// Need to check if any wires connect to module ports
-			pool<SigSpec> input_port_sigs;
+			input_port_sigs.clear();
 			pool<SigSpec> output_port_sigs;
 			for (auto wire : module->selected_wires())
 				if (wire->port_input || wire->port_output) {
@@ -176,7 +198,7 @@ struct OptBalanceTreeWorker {
 				}
 
 			// Actual logic starts here
-			pool<Cell*> consumed_cells;
+			consumed_cells.clear();
 			for (auto cell : module->selected_cells())
 			{
 				// If consumed or not the correct type, skip
@@ -189,14 +211,18 @@ struct OptBalanceTreeWorker {
 				pool<Cell*> sinks;
 				pool<Cell*> current_loads = sig_to_sink[y];
 				pool<Cell*> next_loads;
+				pool<Cell*> visited_loads;
 				while (!current_loads.empty())
 				{
 					// Find each sink and see what they are
 					for (auto x : current_loads)
 					{
-						// If not the correct type, don't follow any further
+						if (!visited_loads.insert(x).second)
+							continue;
+
+						// If not the correct type or signedness, don't follow any further
 						// (but add the originating cell to the list of sinks)
-						if (!is_right_type(x, cell_type))
+						if (!is_right_type(x, cell_type) || !is_same_signedness(x, cell))
 						{
 							sinks.insert(cell);
 							continue;
@@ -246,32 +272,44 @@ struct OptBalanceTreeWorker {
 					if (consumed_cells.count(head_cell))
 						continue;
 
-					// Get sources of the chain
-					dict<SigSpec, int> sources;
-					dict<SigSpec, bool> signeds;
-					int inner_cells = 0;
-					std::deque<Cell*> bfs_queue = {head_cell};
-					while (bfs_queue.size())
+					// Collect the chain cone into a topological sort
+					TopoSort<Cell*, IdString::compare_ptr_by_name<Cell>> toposort;
+					toposort.analyze_loops = false;
+					toposort.node(head_cell);
+					vector<Cell*> queue = {head_cell};
+					while (!queue.empty())
 					{
-						Cell* x = bfs_queue.front();
-						bfs_queue.pop_front();
-
-						for (IdString port: {ID::A, ID::B}) {
-							auto sig = sigmap(x->getPort(port));
-							Cell* drv = sig_to_driver[sig];
-							bool drv_ok = drv && is_right_type(drv, cell_type);
-							for (auto bit : sig) {
-								if (input_port_sigs.count(bit) && !consumed_cells.count(drv)) {
-									drv_ok = false;
-									break;
-								}
+						Cell *x = queue.back();
+						queue.pop_back();
+						for (IdString port: {ID::A, ID::B})
+							if (Cell *drv = chain_driver(x, port, cell_type)) {
+								if (!toposort.has_node(drv))
+									queue.push_back(drv);
+								toposort.edge(drv, x);
 							}
-							if (drv_ok) {
-								inner_cells++;
-								bfs_queue.push_back(drv);
+					}
+
+					// Abandon chains containing combinational loops, since
+					// rebalancing them is not sound (and would not terminate)
+					if (!toposort.sort())
+						continue;
+
+					// Get sources of the chain: process cells from head to
+					// drivers, counting the paths leading back to the head so
+					// reconvergent sources are counted with multiplicity
+					dict<SigSpec, int> sources;
+					int inner_cells = GetSize(toposort.sorted) - 1;
+					dict<Cell*, int> reach;
+					reach[head_cell] = 1;
+					for (int i = GetSize(toposort.sorted); i-- > 0; )
+					{
+						Cell* x = toposort.sorted[i];
+						for (IdString port: {ID::A, ID::B}) {
+							if (Cell *drv = chain_driver(x, port, cell_type)) {
+								reach[drv] += reach[x];
 							} else {
-								sources[sig]++;
-								signeds[sig] = x->getParam(port == ID::A ? ID::A_SIGNED : ID::B_SIGNED).as_bool();
+								auto sig = sigmap(x->getPort(port));
+								sources[sig] += reach[x];
 							}
 						}
 					}
@@ -279,26 +317,19 @@ struct OptBalanceTreeWorker {
 					if (inner_cells)
 					{
 						// Create a tree
-						log_debug("  Creating tree for %s with %d sources and %d inner cells...\n", log_id(head_cell), GetSize(sources), inner_cells);
-						
+						log_debug("  Creating tree for %s with %d sources and %d inner cells...\n", head_cell, GetSize(sources), inner_cells);
+
 						// Build a vector of all source signals
 						vector<SigSpec> source_signals;
-						vector<bool> signed_flags;
 						for (auto &source : sources) {
 							for (int i = 0; i < source.second; i++) {
 								source_signals.push_back(source.first);
-								signed_flags.push_back(signeds[source.first]);
 							}
 						}
 
-						// If not all signed flags are the same, do not balance
-						if (!std::all_of(signed_flags.begin(), signed_flags.end(), [&](bool flag) { return flag == signed_flags[0]; })) {
-							continue;
-						}
-						
 						// Create the balanced tree
 						SigSpec tree_output = create_balanced_tree(source_signals, cell_type, head_cell);
-						
+
 						// Connect the tree output to the head cell's output
 						SigSpec head_output = sigmap(head_cell->getPort(ID::Y));
 						int connect_width = std::min(head_output.size(), tree_output.size());
@@ -313,7 +344,7 @@ struct OptBalanceTreeWorker {
 					}
 				}
 			}
-			
+
 			// Remove all consumed cells, which now have been replaced by trees
 			for (auto cell : consumed_cells)
 				module->remove(cell);
@@ -369,7 +400,7 @@ struct OptBalanceTreePass : public Pass {
 
 		// Log stats
 		for (auto cell_type : cell_types)
-			log("Converted %d %s cells into trees.\n", cell_count[cell_type], log_id(cell_type));
+			log("Converted %d %s cells into trees.\n", cell_count[cell_type], PooledName(design, cell_type).unescape());
 
 		// Clean up
 		Yosys::run_pass("clean -purge");

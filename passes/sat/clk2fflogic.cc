@@ -90,7 +90,7 @@ struct Clk2fflogicPass : public Pass {
 			module->addFfGate(NEW_ID, sig, sampled_sig);
 		else
 			module->addFf(NEW_ID, sig, sampled_sig);
-		return module->Eqx(NEW_ID, {sampled_sig, sig}, polarity ? SigSpec {State::S0, State::S1} : SigSpec {State::S1, State::S0});
+		return module->Eqx(NEW_ID, SigSpec{sampled_sig, sig}, polarity ? SigSpec {State::S0, State::S1} : SigSpec {State::S1, State::S0});
 	}
 	// Sampled and current value of a data signal.
 	SampledSig sample_data(Module *module, SigSpec sig, RTLIL::Const init, bool is_fine, bool set_attribute = false) {
@@ -110,8 +110,8 @@ struct Clk2fflogicPass : public Pass {
 		if (set_attribute) {
 			for (auto &chunk : sig.chunks())
 				if (chunk.wire != nullptr)
-					chunk.wire->set_bool_attribute(ID::keep);
-			cell->set_bool_attribute(ID(clk2fflogic));
+					chunk.wire->attributes.set_bool(ID::keep);
+			cell->attributes.set_bool(ID(clk2fflogic));
 		}
 
 		return {sampled_sig, sig};
@@ -123,10 +123,14 @@ struct Clk2fflogicPass : public Pass {
 			return module->Mux(NEW_ID, a, b, s);
 	}
 	SigSpec bitwise_sr(Module *module, SigSpec a, SigSpec s, SigSpec r, bool is_fine) {
-		if (is_fine)
-			return module->AndGate(NEW_ID, module->OrGate(NEW_ID, a, s), module->NotGate(NEW_ID, r));
-		else
-			return module->And(NEW_ID, module->Or(NEW_ID, a, s), module->Not(NEW_ID, r));
+		if (is_fine) {
+			return module->MuxGate(NEW_ID, module->AndGate(NEW_ID, module->OrGate(NEW_ID, a, s), module->NotGate(NEW_ID, r)), RTLIL::State::Sx, module->AndGate(NEW_ID, s, r));
+		} else {
+			std::vector<SigBit> y;
+			for (int i = 0; i < a.size(); i++)
+				y.push_back(module->MuxGate(NEW_ID, module->AndGate(NEW_ID, module->OrGate(NEW_ID, a[i], s[i]), module->NotGate(NEW_ID, r[i])), RTLIL::State::Sx, module->AndGate(NEW_ID, s[i], r[i])));
+			return y;
+		}
 	}
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
 	{
@@ -165,11 +169,13 @@ struct Clk2fflogicPass : public Pass {
 
 			for (auto &mem : Mem::get_selected_memories(module))
 			{
+				std::string memid = mem.memid.unescape();
+
 				for (int i = 0; i < GetSize(mem.rd_ports); i++) {
 					auto &port = mem.rd_ports[i];
 					if (port.clk_enable)
 						log_error("Read port %d of memory %s.%s is clocked. This is not supported by \"clk2fflogic\"! "
-								"Call \"memory\" with -nordff to avoid this error.\n", i, log_id(mem.memid), log_id(module));
+								"Call \"memory\" with -nordff to avoid this error.\n", i, memid, module);
 				}
 
 				for (int i = 0; i < GetSize(mem.wr_ports); i++)
@@ -180,10 +186,10 @@ struct Clk2fflogicPass : public Pass {
 						continue;
 
 					log("Modifying write port %d on memory %s.%s: CLK=%s, A=%s, D=%s\n",
-							i, log_id(module), log_id(mem.memid), log_signal(port.clk),
+							i, module, memid, log_signal(port.clk),
 							log_signal(port.addr), log_signal(port.data));
 
-					Wire *past_clk = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#past_clk#%s", log_id(mem.memid), i, log_signal(port.clk))));
+					Wire *past_clk = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#past_clk#%s", memid, i, log_signal(port.clk))));
 					past_clk->attributes[ID::init] = port.clk_polarity ? State::S1 : State::S0;
 					module->addFf(NEW_ID, port.clk, past_clk);
 
@@ -197,15 +203,15 @@ struct Clk2fflogicPass : public Pass {
 						clock_edge_pattern.append(State::S0);
 					}
 
-					SigSpec clock_edge = module->Eqx(NEW_ID, {port.clk, SigSpec(past_clk)}, clock_edge_pattern);
+					SigSpec clock_edge = module->Eqx(NEW_ID, SigSpec{port.clk, SigSpec(past_clk)}, clock_edge_pattern);
 
-					SigSpec en_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#en_q", log_id(mem.memid), i)), GetSize(port.en));
+					SigSpec en_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#en_q", memid, i)), GetSize(port.en));
 					module->addFf(NEW_ID, port.en, en_q);
 
-					SigSpec addr_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#addr_q", log_id(mem.memid), i)), GetSize(port.addr));
+					SigSpec addr_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#addr_q", memid, i)), GetSize(port.addr));
 					module->addFf(NEW_ID, port.addr, addr_q);
 
-					SigSpec data_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#data_q", log_id(mem.memid), i)), GetSize(port.data));
+					SigSpec data_q = module->addWire(NEW_ID_SUFFIX(stringf("%s#%d#data_q", memid, i)), GetSize(port.data));
 					module->addFf(NEW_ID, port.data, data_q);
 
 					port.clk = State::S0;
@@ -270,7 +276,7 @@ struct Clk2fflogicPass : public Pass {
 					cell->setParam(ID::TRG_ENABLE, false);
 					cell->setParam(ID::TRG_WIDTH, 0);
 					cell->setParam(ID::TRG_POLARITY, false);
-					cell->set_bool_attribute(ID(trg_on_gclk));
+					cell->attributes.set_bool(ID(trg_on_gclk));
 
 					continue;
 				}
@@ -287,16 +293,16 @@ struct Clk2fflogicPass : public Pass {
 
 				if (ff.has_clk) {
 					log("Replacing %s.%s (%s): CLK=%s, D=%s, Q=%s\n",
-							log_id(module), log_id(cell), log_id(cell->type),
+							module, cell, cell->type.unescape(),
 							log_signal(ff.sig_clk), log_signal(ff.sig_d), log_signal(ff.sig_q));
 				} else if (ff.has_aload) {
 					log("Replacing %s.%s (%s): EN=%s, D=%s, Q=%s\n",
-							log_id(module), log_id(cell), log_id(cell->type),
+							module, cell, cell->type.unescape(),
 							log_signal(ff.sig_aload), log_signal(ff.sig_ad), log_signal(ff.sig_q));
 				} else {
 					// $sr.
 					log("Replacing %s.%s (%s): SET=%s, CLR=%s, Q=%s\n",
-							log_id(module), log_id(cell), log_id(cell->type),
+							module, cell, cell->type.unescape(),
 							log_signal(ff.sig_set), log_signal(ff.sig_clr), log_signal(ff.sig_q));
 				}
 

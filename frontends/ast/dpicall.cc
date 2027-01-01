@@ -19,7 +19,7 @@
 
 #include "ast.h"
 
-#ifdef YOSYS_ENABLE_PLUGINS
+#ifdef YOSYS_ENABLE_LIBFFI
 
 #include <dlfcn.h>
 #include <ffi.h>
@@ -46,7 +46,7 @@ static ffi_fptr resolve_fn (std::string symbol_name)
 
 		if (symbol == nullptr)
 			log_error("unable to resolve '%s': can't find symbol `%s' in plugin `%s'\n",
-					symbol_name.c_str(), real_symbol_name.c_str(), plugin_name.c_str());
+					symbol_name, real_symbol_name, plugin_name);
 
 		return (ffi_fptr) symbol;
 	}
@@ -149,7 +149,7 @@ std::unique_ptr<AST::AstNode> AST::dpi_call(AstSrcLocType loc, const std::string
 
 YOSYS_NAMESPACE_END
 
-#else /* YOSYS_ENABLE_PLUGINS */
+#else /* YOSYS_ENABLE_LIBFFI */
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -160,5 +160,4 @@ std::unique_ptr<AST::AstNode> AST::dpi_call(AstSrcLocType, const std::string&, c
 
 YOSYS_NAMESPACE_END
 
-#endif /* YOSYS_ENABLE_PLUGINS */
-
+#endif /* YOSYS_ENABLE_LIBFFI */

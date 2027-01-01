@@ -8,9 +8,7 @@
 
 YOSYS_NAMESPACE_BEGIN
 
-namespace RTLIL {
-	struct IdString;
-}
+struct IdString;
 
 inline std::string vstringf(const char *fmt, va_list ap)
 {
@@ -197,6 +195,28 @@ check_format(std::string_view fmt, int fmt_start, bool *has_escapes, FoundFormat
 	ensure_no_format_spec(fmt, fmt_start, has_escapes);
 }
 
+template <class T>
+static auto has_name_member_imp(int)
+	-> decltype(static_cast<const IdString>(std::declval<T>().name), std::true_type{});
+
+template <class T>
+static auto has_name_member_imp(long)
+	-> std::false_type;
+
+template <class T>
+struct has_name_member : decltype(has_name_member_imp<T>(0)){};
+
+template <class T>
+static auto ptr_has_name_member_imp(int)
+	-> decltype(static_cast<const IdString>(std::declval<T>()->name), std::true_type{});
+
+template <class T>
+static auto ptr_has_name_member_imp(long)
+	-> std::false_type;
+
+template <class T>
+struct ptr_has_name_member : decltype(ptr_has_name_member_imp<T>(0)){};
+
 // Check that the format string `fmt.substr(fmt_start)` is valid for the given type arguments.
 // Fills `specs` with the FoundFormatSpecs found in the format string.
 // `int_args_consumed` is the number of int arguments already consumed to satisfy the
@@ -245,7 +265,8 @@ constexpr void check_format(std::string_view fmt, int fmt_start, bool *has_escap
 		if constexpr (!std::is_convertible_v<Arg, const char *> &&
 		        !std::is_convertible_v<Arg, const std::string &> &&
 			!std::is_convertible_v<Arg, const std::string_view &> &&
-			!std::is_convertible_v<Arg, const RTLIL::IdString &>) {
+			!has_name_member<Arg>() &&
+			!ptr_has_name_member<Arg>()) {
 			YOSYS_ABORT("Expected type convertible to char *");
 		}
 		*specs = found;
@@ -283,10 +304,6 @@ void format_emit_string(std::string &result, std::string_view spec, int *dynamic
 // Emit the string representation of `arg` that has been converted to a `std::string_view'.
 void format_emit_string_view(std::string &result, std::string_view spec, int *dynamic_ints,
 	DynamicIntCount num_dynamic_ints, std::string_view arg);
-
-// Emit the string representation of `arg` that has been converted to a `RTLIL::IdString'.
-void format_emit_idstring(std::string &result, std::string_view spec, int *dynamic_ints,
-	DynamicIntCount num_dynamic_ints, const RTLIL::IdString &arg);
 
 // Emit the string representation of `arg` that has been converted to a `double'.
 void format_emit_void_ptr(std::string &result, std::string_view spec, int *dynamic_ints,
@@ -338,9 +355,14 @@ inline void format_emit_one(std::string &result, std::string_view fmt, const Fou
 			format_emit_string_view(result, spec, dynamic_ints, num_dynamic_ints, s);
 			return;
 		}
-		if constexpr (std::is_convertible_v<Arg, const RTLIL::IdString &>) {
-			const RTLIL::IdString &s = arg;
-			format_emit_idstring(result, spec, dynamic_ints, num_dynamic_ints, s);
+		if constexpr (has_name_member<Arg>()) {
+			const std::string &s = arg.name.unescape();
+			format_emit_string(result, spec, dynamic_ints, num_dynamic_ints, s);
+			return;
+		}
+		if constexpr (ptr_has_name_member<Arg>()) {
+			const std::string &s = arg->name.unescape();
+			format_emit_string(result, spec, dynamic_ints, num_dynamic_ints, s);
 			return;
 		}
 		break;
@@ -441,7 +463,8 @@ public:
 private:
 	std::string_view fmt;
 	bool has_escapes = false;
-	FoundFormatSpec specs[sizeof...(Args)] = {};
+	// Making array at least size of one to make MSVC happy and strict to standards
+	FoundFormatSpec specs[sizeof...(Args) ? sizeof...(Args) : 1] = {};
 };
 
 template <typename T> struct WrapType { using type = T; };
@@ -468,10 +491,31 @@ bool check_directory_exists(const std::string& dirname, bool is_exec = false);
 bool is_absolute_path(std::string filename);
 void remove_directory(std::string dirname);
 bool create_directory(const std::string& dirname);
+bool make_private_directory(const std::string& dirname);
+std::string make_user_tmpdir(const std::string& name);
 std::string escape_filename_spaces(const std::string& filename);
 void append_globbed(std::vector<std::string>& paths, std::string pattern);
 std::string name_from_file_path(std::string path);
+std::string absolute_path(const std::string& path);
 std::string parent_from_file_path(std::string path);
+
+// Exclusive inter-process file lock (flock/LockFileEx, no-op on WASI),
+// released on destruction. Never unlinks the lock file: that would reopen the race.
+struct ScopedFileLock {
+	ScopedFileLock(const std::string &path);
+	~ScopedFileLock();
+	ScopedFileLock(const ScopedFileLock &) = delete;
+	ScopedFileLock &operator=(const ScopedFileLock &) = delete;
+private:
+#if defined(_WIN32)
+	void *handle = nullptr;
+#elif !defined(__wasi__)
+	int fd = -1;
+#endif
+};
+
+// Current process id (0 on WASI).
+unsigned get_process_id();
 
 YOSYS_NAMESPACE_END
 

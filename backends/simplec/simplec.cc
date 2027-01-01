@@ -26,39 +26,45 @@ PRIVATE_NAMESPACE_BEGIN
 
 struct HierDirtyFlags;
 
-static pool<string> reserved_cids;
-static dict<IdString, string> id2cid;
-
-static string cid(IdString id)
+struct CIdentifiers
 {
-	if (id2cid.count(id) == 0)
+	const Design *design;
+	pool<string> reserved;
+	dict<IdString, string> id2cid;
+
+	CIdentifiers(const Design *design) : design(design) { }
+
+	string cid(IdString id)
 	{
-		string s = id.str();
-		if (GetSize(s) < 2) log_abort();
+		if (id2cid.count(id) == 0)
+		{
+			string s = design->twines().str(id);
+			if (GetSize(s) < 2) log_abort();
 
-		if (s[0] == '\\')
-			s = s.substr(1);
+			if (s[0] == '\\')
+				s = s.substr(1);
 
-		if ('0' <= s[0] && s[0] <= '9') {
-			s = "_" + s;
+			if ('0' <= s[0] && s[0] <= '9') {
+				s = "_" + s;
+			}
+
+			for (int i = 0; i < GetSize(s); i++) {
+				if ('0' <= s[i] && s[i] <= '9') continue;
+				if ('A' <= s[i] && s[i] <= 'Z') continue;
+				if ('a' <= s[i] && s[i] <= 'z') continue;
+				s[i] = '_';
+			}
+
+			while (reserved.count(s))
+				s += "_";
+
+			reserved.insert(s);
+			id2cid[id] = s;
 		}
 
-		for (int i = 0; i < GetSize(s); i++) {
-			if ('0' <= s[i] && s[i] <= '9') continue;
-			if ('A' <= s[i] && s[i] <= 'Z') continue;
-			if ('a' <= s[i] && s[i] <= 'z') continue;
-			s[i] = '_';
-		}
-
-		while (reserved_cids.count(s))
-			s += "_";
-
-		reserved_cids.insert(s);
-		id2cid[id] = s;
+		return id2cid.at(id);
 	}
-
-	return id2cid.at(id);
-}
+};
 
 struct HierDirtyFlags
 {
@@ -72,13 +78,13 @@ struct HierDirtyFlags
 	dict<IdString, HierDirtyFlags*> children;
 	string prefix, log_prefix;
 
-	HierDirtyFlags(Module *module, IdString hiername, HierDirtyFlags *parent, const string &prefix, const string &log_prefix) :
+	HierDirtyFlags(CIdentifiers &cids, Module *module, IdString hiername, HierDirtyFlags *parent, const string &prefix, const string &log_prefix) :
 			dirty(0), module(module), hiername(hiername), parent(parent), prefix(prefix), log_prefix(log_prefix)
 	{
 		for (Cell *cell : module->cells()) {
 			Module *mod = module->design->module(cell->type);
-			if (mod) children[cell->name] = new HierDirtyFlags(mod, cell->name, this,
-					prefix + cid(cell->name) + ".", log_prefix + "." + prefix + log_id(cell->name));
+			if (mod) children[cell->name] = new HierDirtyFlags(cids, mod, cell->name, this,
+					prefix + cids.cid(cell->name) + ".", log_prefix + "." + prefix + cell->name.unescape());
 		}
 	}
 
@@ -154,6 +160,7 @@ struct SimplecWorker
 	int max_uintsize = 32;
 
 	Design *design;
+	CIdentifiers cids;
 	dict<Module*, SigMap> sigmaps;
 
 	vector<string> signal_declarations;
@@ -176,8 +183,13 @@ struct SimplecWorker
 	pool<string> activated_cells;
 	pool<string> reactivated_cells;
 
-	SimplecWorker(Design *design) : design(design)
+	SimplecWorker(Design *design) : design(design), cids(design)
 	{
+	}
+
+	string cid(IdString id)
+	{
+		return cids.cid(id);
 	}
 
 	string sigtype(int n)
@@ -271,7 +283,7 @@ struct SimplecWorker
 			util_declarations.push_back(stringf("    sig->%s &= ~(1UL << %d);", value_name, word_offset));
 		#else
 			util_declarations.push_back(stringf("    sig->%s = (sig->%s & ~((uint%d_t)1 << %d)) | ((uint%d_t)value << %d);",
-					value_name.c_str(), value_name.c_str(), max_uintsize, word_offset, max_uintsize, word_offset));
+					value_name, value_name, max_uintsize, word_offset, max_uintsize, word_offset));
 		#endif
 
 			util_declarations.push_back(stringf("}"));
@@ -354,23 +366,23 @@ struct SimplecWorker
 		struct_declarations.push_back("  // Input Ports");
 		for (Wire *w : mod->wires())
 			if (w->port_input)
-				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), log_id(w)));
+				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), w));
 
 		struct_declarations.push_back("");
 		struct_declarations.push_back("  // Output Ports");
 		for (Wire *w : mod->wires())
 			if (!w->port_input && w->port_output)
-				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), log_id(w)));
+				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), w));
 
 		struct_declarations.push_back("");
 		struct_declarations.push_back("  // Internal Wires");
 		for (Wire *w : mod->wires())
 			if (!w->port_input && !w->port_output)
-				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), log_id(w)));
+				struct_declarations.push_back(stringf("  %s %s; // %s", sigtype(w->width), cid(w->name), w));
 
 		for (Cell *c : mod->cells())
 			if (design->module(c->type))
-				struct_declarations.push_back(stringf("  struct %s_state_t %s; // %s", cid(c->type), cid(c->name), log_id(c)));
+				struct_declarations.push_back(stringf("  struct %s_state_t %s; // %s", cid(c->type), cid(c->name), c));
 
 		struct_declarations.push_back(stringf("};"));
 		struct_declarations.push_back("#endif");
@@ -391,7 +403,7 @@ struct SimplecWorker
 
 			log_assert(y.wire);
 			funct_declarations.push_back(util_set_bit(work->prefix + cid(y.wire->name), y.wire->width, y.offset, expr) +
-					stringf(" // %s (%s)", log_id(cell), log_id(cell->type)));
+					stringf(" // %s (%s)", cell, cell->type.unescape()));
 
 			work->set_dirty(y);
 			return;
@@ -418,7 +430,7 @@ struct SimplecWorker
 
 			log_assert(y.wire);
 			funct_declarations.push_back(util_set_bit(work->prefix + cid(y.wire->name), y.wire->width, y.offset, expr) +
-					stringf(" // %s (%s)", log_id(cell), log_id(cell->type)));
+					stringf(" // %s (%s)", cell, cell->type.unescape()));
 
 			work->set_dirty(y);
 			return;
@@ -441,7 +453,7 @@ struct SimplecWorker
 
 			log_assert(y.wire);
 			funct_declarations.push_back(util_set_bit(work->prefix + cid(y.wire->name), y.wire->width, y.offset, expr) +
-					stringf(" // %s (%s)", log_id(cell), log_id(cell->type)));
+					stringf(" // %s (%s)", cell, cell->type.unescape()));
 
 			work->set_dirty(y);
 			return;
@@ -466,7 +478,7 @@ struct SimplecWorker
 
 			log_assert(y.wire);
 			funct_declarations.push_back(util_set_bit(work->prefix + cid(y.wire->name), y.wire->width, y.offset, expr) +
-					stringf(" // %s (%s)", log_id(cell), log_id(cell->type)));
+					stringf(" // %s (%s)", cell, cell->type.unescape()));
 
 			work->set_dirty(y);
 			return;
@@ -490,13 +502,13 @@ struct SimplecWorker
 
 			log_assert(y.wire);
 			funct_declarations.push_back(util_set_bit(work->prefix + cid(y.wire->name), y.wire->width, y.offset, expr) +
-					stringf(" // %s (%s)", log_id(cell), log_id(cell->type)));
+					stringf(" // %s (%s)", cell, cell->type.unescape()));
 
 			work->set_dirty(y);
 			return;
 		}
 
-		log_error("No C model for %s available at the moment (FIXME).\n", log_id(cell->type));
+		log_error("No C model for %s available at the moment (FIXME).\n", cell->type.unescape());
 	}
 
 	void eval_dirty(HierDirtyFlags *work)
@@ -517,13 +529,14 @@ struct SimplecWorker
 						if (chunk.wire == nullptr)
 							continue;
 						if (verbose)
-							log("    Propagating %s.%s[%d:%d].\n", work->log_prefix, log_id(chunk.wire), chunk.offset+chunk.width-1, chunk.offset);
+							log("    Propagating %s.%s[%d:%d].\n", work->log_prefix, chunk.wire, chunk.offset+chunk.width-1, chunk.offset);
 						funct_declarations.push_back(stringf("  // Updated signal in %s: %s", work->log_prefix, log_signal(chunk)));
 					}
 
 					for (SigBit bit : dirtysig)
 					{
 						if (bit2output[work->module].count(bit) && work->parent)
+						{
 							for (auto outbit : bit2output[work->module][bit])
 							{
 								Module *parent_mod = work->parent->module;
@@ -539,9 +552,10 @@ struct SimplecWorker
 								work->parent->set_dirty(parent_bit);
 
 								if (verbose)
-									log("      Propagating %s.%s[%d] -> %s.%s[%d].\n", work->log_prefix, log_id(bit.wire), bit.offset,
-											work->parent->log_prefix.c_str(), log_id(parent_bit.wire), parent_bit.offset);
+									log("      Propagating %s.%s[%d] -> %s.%s[%d].\n", work->log_prefix, bit.wire, bit.offset,
+											work->parent->log_prefix, parent_bit.wire, parent_bit.offset);
 							}
+						}
 
 						for (auto &port : bit2cell[work->module][bit])
 						{
@@ -556,12 +570,12 @@ struct SimplecWorker
 								child->set_dirty(child_bit);
 
 								if (verbose)
-									log("      Propagating %s.%s[%d] -> %s.%s.%s[%d].\n", work->log_prefix, log_id(bit.wire), bit.offset,
-											work->log_prefix.c_str(), log_id(std::get<0>(port)), log_id(child_bit.wire), child_bit.offset);
+									log("      Propagating %s.%s[%d] -> %s.%s.%s[%d].\n", work->log_prefix, bit.wire, bit.offset,
+											work->log_prefix, std::get<0>(port), child_bit.wire, child_bit.offset);
 							} else {
 								if (verbose)
-									log("      Marking cell %s.%s (via %s.%s[%d]).\n", work->log_prefix, log_id(std::get<0>(port)),
-											work->log_prefix.c_str(), log_id(bit.wire), bit.offset);
+									log("      Marking cell %s.%s (via %s.%s[%d]).\n", work->log_prefix, std::get<0>(port),
+											work->log_prefix, bit.wire, bit.offset);
 								work->set_dirty(std::get<0>(port));
 							}
 						}
@@ -576,10 +590,10 @@ struct SimplecWorker
 						if (cell == nullptr || topoidx.at(cell) < topoidx.at(c))
 							cell = c;
 
-					string hiername = work->log_prefix + "." + log_id(cell);
+					string hiername = work->log_prefix + "." + cell->name.unescape();
 
 					if (verbose)
-						log("    Evaluating %s (%s, best of %d).\n", hiername, log_id(cell->type), GetSize(work->dirty_cells));
+						log("    Evaluating %s (%s, best of %d).\n", hiername, cell->type.unescape(), GetSize(work->dirty_cells));
 
 					if (activated_cells.count(hiername))
 						reactivated_cells.insert(hiername);
@@ -618,8 +632,8 @@ struct SimplecWorker
 
 			if (verbose)
 				log("  Propagating alias %s.%s[%d] -> %s.%s[%d].\n",
-						work->log_prefix.c_str(), log_id(canonical_bit.wire), canonical_bit.offset,
-						work->log_prefix.c_str(), log_id(bit.wire), bit.offset);
+						work->log_prefix, canonical_bit.wire, canonical_bit.offset,
+						work->log_prefix, bit.wire, bit.offset);
 		}
 
 		work->sticky_dirty_bits.clear();
@@ -653,7 +667,7 @@ struct SimplecWorker
 
 		for (Wire *w : module->wires())
 		{
-			if (w->attributes.count(ID::init))
+			if (w->attributes.has(ID::init))
 			{
 				SigSpec sig = sigmaps.at(module)(w);
 				Const val = w->attributes.at(ID::init);
@@ -716,7 +730,7 @@ struct SimplecWorker
 	{
 		create_module_struct(mod);
 
-		HierDirtyFlags work(mod, IdString(), nullptr, "state->", log_id(mod->name));
+		HierDirtyFlags work(cids, mod, IdString(), nullptr, "state->", mod->name.unescape());
 
 		make_init_func(&work);
 		make_eval_func(&work);
@@ -765,9 +779,6 @@ struct SimplecBackend : public Backend {
 	}
 	void execute(std::ostream *&f, std::string filename, std::vector<std::string> args, RTLIL::Design *design) override
 	{
-		reserved_cids.clear();
-		id2cid.clear();
-
 		SimplecWorker worker(design);
 
 		log_header(design, "Executing SIMPLEC backend.\n");

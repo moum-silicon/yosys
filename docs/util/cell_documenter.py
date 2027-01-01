@@ -8,6 +8,7 @@ import re
 
 from typing import Any
 from sphinx.application import Sphinx
+from sphinx.environment import BuildEnvironment
 from sphinx.ext import autodoc
 from sphinx.ext.autodoc import Documenter
 from sphinx.util import logging
@@ -34,7 +35,19 @@ class YosysCell:
     inputs: list[str]
     outputs: list[str]
     properties: list[str]
-    
+
+def get_cells_obj(cells_json: Path) -> dict[str, dict[str, list[str] | dict[str]]]:
+    try:
+        with open(cells_json, "r") as f:
+            return json.loads(f.read())
+    except FileNotFoundError:
+        logger.warning(
+            f"unable to find cell lib at {cells_json}",
+            type = 'cellref',
+            subtype = 'cell_lib'
+        )
+        return {}
+
 class YosysCellGroupDocumenter(Documenter):
     objtype = 'cellgroup'
     priority = 10
@@ -53,21 +66,11 @@ class YosysCellGroupDocumenter(Documenter):
     def cell_lib(self) -> dict[str, list[str] | dict[str]]:
         if not self.__cell_lib:
             self.__cell_lib = {}
-            cells_obj: dict[str, dict[str, list[str] | dict[str]]]
-            try:
-                with open(self.config.cells_json, "r") as f:
-                    cells_obj = json.loads(f.read())
-            except FileNotFoundError:
-                logger.warning(
-                    f"unable to find cell lib at {self.config.cells_json}",
-                    type = 'cellref',
-                    subtype = 'cell_lib'
-                )
-            else:
-                for (name, obj) in cells_obj.get(self.lib_key, {}).items():
-                    self.__cell_lib[name] = obj
+            cells_obj = get_cells_obj(self.config.cells_json)
+            for (name, obj) in cells_obj.get(self.lib_key, {}).items():
+                self.__cell_lib[name] = obj
         return self.__cell_lib
-    
+
     @classmethod
     def can_document_member(
         cls,
@@ -83,7 +86,7 @@ class YosysCellGroupDocumenter(Documenter):
             self.content_indent = ''
         self.fullname = self.modname = self.name
         return True
-    
+
     def import_object(self, raiseerror: bool = False) -> bool:
         # get cell
         try:
@@ -95,16 +98,16 @@ class YosysCellGroupDocumenter(Documenter):
 
         self.real_modname = self.modname
         return True
-    
+
     def get_sourcename(self) -> str:
         return self.env.doc2path(self.env.docname)
-    
+
     def format_name(self) -> str:
         return self.options.caption or ''
 
     def format_signature(self, **kwargs: Any) -> str:
         return self.modname
-    
+
     def add_directive_header(self, sig: str) -> None:
         domain = getattr(self, 'domain', 'cell')
         directive = getattr(self, 'directivetype', 'group')
@@ -118,7 +121,7 @@ class YosysCellGroupDocumenter(Documenter):
 
         if self.options.noindex:
             self.add_line('   :noindex:', sourcename)
-    
+
     def add_content(self, more_content: Any | None) -> None:
         # groups have no native content
         # add additional content (e.g. from document), if present
@@ -206,6 +209,13 @@ class YosysCellGroupDocumenter(Documenter):
                 type = 'cellref'
             )
             return
+        elif self.lib_key == 'groups':
+            doc2group: dict[str, set[str]] = self.env.domaindata['cell']['doc2group']
+            try:
+                doc_groups = doc2group[self.env.docname]
+            except KeyError:
+                doc2group[self.env.docname] = doc_groups = set()
+            doc_groups.add(self.name)
 
         # check __module__ of object (for members not given explicitly)
         # if check_module:
@@ -271,22 +281,22 @@ class YosysCellDocumenter(YosysCellGroupDocumenter):
         self.fullname = ((self.modname) + (thing or ''))
 
         return True
-    
+
     def import_object(self, raiseerror: bool = False) -> bool:
         if super().import_object(raiseerror):
             self.object = YosysCell(self.modname, **self.object[1])
             return True
         return False
-    
+
     def get_sourcename(self) -> str:
         return self.object.source.split(":")[0]
-    
+
     def format_name(self) -> str:
         return self.object.name
 
     def format_signature(self, **kwargs: Any) -> str:
         return self.groupname + self.fullname + self.attribute
-    
+
     def add_directive_header(self, sig: str) -> None:
         domain = getattr(self, 'domain', self.objtype)
         directive = getattr(self, 'directivetype', 'def')
@@ -310,7 +320,7 @@ class YosysCellDocumenter(YosysCellGroupDocumenter):
 
         if self.options.noindex:
             self.add_line('   :noindex:', sourcename)
-    
+
     def add_content(self, more_content: Any | None) -> None:
         # set sourcename and add content from attribute documentation
         sourcename = self.get_sourcename()
@@ -360,7 +370,7 @@ class YosysCellSourceDocumenter(YosysCellDocumenter):
         if isinstance(parent, YosysCellDocumenter):
             return True
         return False
-    
+
     def add_directive_header(self, sig: str) -> None:
         domain = getattr(self, 'domain', 'cell')
         directive = getattr(self, 'directivetype', 'source')
@@ -383,7 +393,7 @@ class YosysCellSourceDocumenter(YosysCellDocumenter):
 
         if self.options.noindex:
             self.add_line('   :noindex:', sourcename)
-    
+
     def add_content(self, more_content: Any | None) -> None:
         # set sourcename and add content from attribute documentation
         sourcename = self.get_sourcename()
@@ -403,13 +413,29 @@ class YosysCellSourceDocumenter(YosysCellDocumenter):
     ) -> tuple[bool, list[tuple[str, Any]]]:
         return False, []
 
+def purge_doc_groups(app: Sphinx, env: BuildEnvironment, docname: str):
+    doc2group: dict[str, set[str]] = env.domaindata['cell']['doc2group']
+    doc2group.pop(docname, None)
+
+def check_doc_groups(app: Sphinx, env: BuildEnvironment):
+    doc2group: dict[str, set[str]] = env.domaindata['cell']['doc2group']
+    all_groups: set[str] = set()
+    for groups in doc2group.values():
+        all_groups.update(groups)
+    cells_obj = get_cells_obj(app.config.cells_json)
+    for group in cells_obj['groups'].keys():
+        if group not in all_groups:
+            logger.warning(f"Undocumented cell group {group!r}")
+
 def setup(app: Sphinx) -> dict[str, Any]:
     app.add_config_value('cells_json', False, 'html', [Path, PosixPath, WindowsPath])
     app.setup_extension('sphinx.ext.autodoc')
+    app.connect('env-purge-doc', purge_doc_groups)
+    app.connect('env-updated', check_doc_groups)
     app.add_autodocumenter(YosysCellDocumenter)
     app.add_autodocumenter(YosysCellSourceDocumenter)
     app.add_autodocumenter(YosysCellGroupDocumenter)
     return {
-        'version': '1',
+        'version': '2',
         'parallel_read_safe': True,
     }

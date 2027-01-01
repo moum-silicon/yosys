@@ -22,11 +22,14 @@
 #include "kernel/json.h"
 #include "kernel/gzip.h"
 #include "kernel/log_help.h"
+#include "kernel/newcelltypes.h"
+#include "libs/ezsat/ezminisat.h"
 
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <filesystem>
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -39,6 +42,7 @@ Pass *current_pass;
 std::map<std::string, Frontend*> frontend_register;
 std::map<std::string, Pass*> pass_register;
 std::map<std::string, Backend*> backend_register;
+std::map<std::string, Target> target_register;
 
 std::vector<std::string> Frontend::next_args;
 
@@ -51,15 +55,79 @@ void request_garbage_collection()
 	garbage_collection_requested = true;
 }
 
+static bool src_loss_debug()
+{
+	static bool enabled = getenv("YOSYS_DEBUG_SRC_LOSS") != nullptr;
+	return enabled;
+}
+
+struct SrcLossGroup {
+	int count = 0;
+	std::string example = {};
+};
+
+struct SrcLossCheck {
+	pool<Hasher::hash_t> seen = {};
+	std::vector<std::string> passes = {};
+	dict<std::string, SrcLossGroup> groups = {};
+	int total = 0;
+
+	void note(const RTLIL::AttrObject *obj, Hasher::hash_t id, const std::string &group, const std::string &name)
+	{
+		if (obj->attributes.has_src() || !seen.insert(id).second)
+			return;
+		SrcLossGroup &g = groups[group];
+		if (g.count++ == 0)
+			g.example = name;
+		total++;
+	}
+
+	void run(RTLIL::Design *design)
+	{
+		for (auto module : design->modules()) {
+			note(module, module->hashidx_, "module", stringf("%s", module->name));
+			for (auto wire : module->wires())
+				note(wire, wire->hashidx_, wire->name.isPublic() ? "wire (public)" : "wire", stringf("%s %s", module->name, wire->name));
+			for (auto cell : module->cells())
+				note(cell, cell->hashidx_, stringf("cell %s", cell->type), stringf("%s %s", module->name, cell->name));
+			for (auto &it : module->memories)
+				note(it.second, it.second->hashidx_, "memory", stringf("%s %s", module->name, it.second->name));
+			for (auto &it : module->processes)
+				note(it.second, it.second->hashidx_, "process", stringf("%s %s", module->name, it.second->name));
+		}
+		if (total > 0) {
+			std::string pass_list = {};
+			for (auto &p : passes)
+				pass_list += (pass_list.empty() ? "" : " ") + p;
+			log("Src loss: %d new object(s) without src after: %s\n", total, pass_list);
+			std::vector<std::pair<int, std::string>> order = {};
+			for (auto &it : groups)
+				order.push_back({-it.second.count, it.first});
+			std::sort(order.begin(), order.end());
+			for (auto &it : order)
+				log("  %7d  %-24s e.g. %s\n", -it.first, it.second, groups.at(it.second).example);
+		}
+		groups.clear();
+		passes.clear();
+		total = 0;
+	}
+};
+
+static SrcLossCheck src_loss_check;
+
 void try_collect_garbage()
 {
 	if (!GarbageCollectionGuard::is_enabled() || !garbage_collection_requested)
 		return;
 	garbage_collection_requested = false;
-	RTLIL::OwningIdString::collect_garbage();
+	if (yosys_design) {
+		if (src_loss_debug())
+			src_loss_check.run(yosys_design.get());
+		yosys_design->gc_twines();
+	}
 }
 
-Pass::Pass(std::string name, std::string short_help, source_location location) : 
+Pass::Pass(std::string name, std::string short_help, source_location location) :
 	pass_name(name), short_help(short_help), location(location)
 {
 	next_queued_pass = first_queued_pass;
@@ -123,7 +191,6 @@ Pass::pre_post_exec_state_t Pass::pre_execute()
 
 void Pass::post_execute(Pass::pre_post_exec_state_t state)
 {
-	IdString::checkpoint();
 	log_suppressed();
 
 	int64_t time_ns = PerformanceTimer::query() - state.begin_ns;
@@ -163,10 +230,10 @@ void Pass::cmd_log_args(const std::vector<std::string> &args)
 {
 	if (args.size() <= 1)
 		return;
-	log("Full command line:");
+	std::string message = "Full command line:";
 	for (size_t i = 0; i < args.size(); i++)
-		log(" %s", args[i]);
-	log("\n");
+		message += stringf(" %s", args[i]);
+	log("%s\n", message);
 }
 
 void Pass::cmd_error(const std::vector<std::string> &args, size_t argidx, std::string msg)
@@ -180,11 +247,12 @@ void Pass::cmd_error(const std::vector<std::string> &args, size_t argidx, std::s
 		command_text = command_text + (command_text.empty() ? "" : " ") + args[i];
 	}
 
-	log("\nSyntax error in command `%s':\n", command_text);
+	log("\n");
+	log("Syntax error in command `%s':\n", command_text);
 	help();
 
 	log_cmd_error("Command syntax error: %s\n> %s\n> %*s^\n",
-			msg.c_str(), command_text.c_str(), error_pos, "");
+			msg, command_text, error_pos, "");
 }
 
 void Pass::extra_args(std::vector<std::string> args, size_t argidx, RTLIL::Design *design, bool select)
@@ -216,7 +284,7 @@ void Pass::call(RTLIL::Design *design, std::string command)
 		return;
 
 	if (tok[0] == '!') {
-#if !defined(YOSYS_DISABLE_SPAWN)
+#if defined(YOSYS_ENABLE_SPAWN)
 		cmd_buf = command.substr(command.find('!') + 1);
 		while (!cmd_buf.empty() && (cmd_buf.back() == ' ' || cmd_buf.back() == '\t' ||
 				cmd_buf.back() == '\r' || cmd_buf.back() == '\n'))
@@ -277,10 +345,11 @@ void Pass::call(RTLIL::Design *design, std::vector<std::string> args)
 		return;
 
 	if (echo_mode) {
-		log("%s", create_prompt(design, 0));
+		std::string message = stringf("%s", create_prompt(design, 0, false));
 		for (size_t i = 0; i < args.size(); i++)
-			log("%s%s", i ? " " : "", args[i]);
+			message += stringf("%s%s", i ? " " : "", args[i]);
 		log("\n");
+		log("%s\n", message);
 	}
 
 	if (pass_register.count(args[0]) == 0)
@@ -288,7 +357,11 @@ void Pass::call(RTLIL::Design *design, std::vector<std::string> args)
 	Pass *pass = pass_register[args[0]];
 
 	// Collect garbage before the next pass if requested. No need to collect garbage after the last pass.
+	if (src_loss_debug())
+		request_garbage_collection();
 	try_collect_garbage();
+	if (src_loss_debug())
+		src_loss_check.passes.push_back(args[0]);
 	GarbageCollectionGuard gc_guard(pass->allow_garbage_collection_during_pass());
 
 	if (pass->experimental_flag)
@@ -304,7 +377,7 @@ void Pass::call(RTLIL::Design *design, std::vector<std::string> args)
 
 void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &selection, std::string command)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
+	IdString backup_selected_active_module = design->selected_active_module;
 	design->selected_active_module.clear();
 	design->push_selection(selection);
 
@@ -316,7 +389,7 @@ void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &sele
 
 void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &selection, std::vector<std::string> args)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
+	IdString backup_selected_active_module = design->selected_active_module;
 	design->selected_active_module.clear();
 	design->push_selection(selection);
 
@@ -328,8 +401,8 @@ void Pass::call_on_selection(RTLIL::Design *design, const RTLIL::Selection &sele
 
 void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::string command)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
-	design->selected_active_module = module->name.str();
+	IdString backup_selected_active_module = design->selected_active_module;
+	design->selected_active_module = module->name;
 	design->push_empty_selection();
 	design->select(module);
 
@@ -341,8 +414,8 @@ void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::str
 
 void Pass::call_on_module(RTLIL::Design *design, RTLIL::Module *module, std::vector<std::string> args)
 {
-	std::string backup_selected_active_module = design->selected_active_module;
-	design->selected_active_module = module->name.str();
+	IdString backup_selected_active_module = design->selected_active_module;
+	design->selected_active_module = module->name;
 	design->push_empty_selection();
 	design->select(module);
 
@@ -428,9 +501,7 @@ Frontend::Frontend(std::string name, std::string short_help, source_location loc
 
 void Frontend::run_register()
 {
-	if (pass_register.count(pass_name) && !replace_existing_pass())
-		log_error("Unable to register pass '%s', pass already exists!\n", pass_name);
-	pass_register[pass_name] = this;
+	Pass::run_register();
 
 	if (frontend_register.count(frontend_name) && !replace_existing_pass())
 		log_error("Unable to register frontend '%s', frontend already exists!\n", frontend_name);
@@ -443,20 +514,29 @@ Frontend::~Frontend()
 
 void Frontend::execute(std::vector<std::string> args, RTLIL::Design *design)
 {
-	log_assert(next_args.empty());
-	do {
-		std::istream *f = NULL;
-		next_args.clear();
-		auto state = pre_execute();
-		execute(f, std::string(), args, design);
-		post_execute(state);
-		args = next_args;
-		delete f;
-	} while (!args.empty());
+	std::vector<std::string> outer_next_args = std::move(next_args);
+	try {
+		do {
+			std::istream *f = NULL;
+			next_args.clear();
+			auto state = pre_execute();
+			execute(f, std::string(), args, design);
+			post_execute(state);
+			args = std::move(next_args);
+			delete f;
+		} while (!args.empty());
+	}
+	catch (...) {
+		next_args = std::move(outer_next_args);
+		throw;
+	}
+	next_args = std::move(outer_next_args);
 }
 
 FILE *Frontend::current_script_file = NULL;
 std::string Frontend::last_here_document;
+std::string Frontend::current_script_filename;
+int Frontend::current_script_lineno = 0;
 
 void Frontend::extra_args(std::istream *&f, std::string &filename, std::vector<std::string> args, size_t argidx, bool bin_input)
 {
@@ -481,8 +561,7 @@ void Frontend::extra_args(std::istream *&f, std::string &filename, std::vector<s
 			if (filename.size() <= 2)
 				log_error("Missing EOT marker in here document!\n");
 			std::string eot_marker = filename.substr(2);
-			if (Frontend::current_script_file == nullptr)
-				filename = "<stdin>";
+			filename = (Frontend::current_script_file == nullptr) ?  "<stdin>" : "<inlined>";
 			last_here_document.clear();
 			while (1) {
 				std::string buffer;
@@ -494,6 +573,7 @@ void Frontend::extra_args(std::istream *&f, std::string &filename, std::vector<s
 					if (buffer.size() > 0 && (buffer[buffer.size() - 1] == '\n' || buffer[buffer.size() - 1] == '\r'))
 						break;
 				}
+				Frontend::current_script_lineno++;
 				size_t indent = buffer.find_first_not_of(" \t\r\n");
 				if (indent != std::string::npos && buffer.compare(indent, eot_marker.size(), eot_marker) == 0)
 					break;
@@ -574,11 +654,9 @@ Backend::Backend(std::string name, std::string short_help, source_location locat
 
 void Backend::run_register()
 {
-	if (pass_register.count(pass_name))
-		log_error("Unable to register pass '%s', pass already exists!\n", pass_name);
-	pass_register[pass_name] = this;
+	Pass::run_register();
 
-	if (backend_register.count(backend_name))
+	if (backend_register.count(backend_name) && !replace_existing_pass())
 		log_error("Unable to register backend '%s', backend already exists!\n", backend_name);
 	backend_register[backend_name] = this;
 }
@@ -740,8 +818,8 @@ static void log_warning_flags(Pass *pass) {
 static struct CellHelpMessages {
 	dict<string, SimHelper> cell_help;
 	CellHelpMessages() {
-#include "techlibs/common/simlib_help.inc"
-#include "techlibs/common/simcells_help.inc"
+#include "kernel/simlib_help.inc"
+#include "kernel/simcells_help.inc"
 		cell_help.sort();
 	}
 	bool contains(string name) { return cell_help.count(get_cell_name(name)) > 0; }
@@ -771,6 +849,10 @@ struct HelpPass : public Pass {
 		bool raise_error = false;
 		std::map<string, vector<string>> groups;
 
+		// get root path
+		auto this_path = std::filesystem::path(source_location::current().file_name());
+		auto source_root = this_path.parent_path().parent_path();
+
 		json.name("cmds"); json.begin_object();
 		// iterate over commands
 		for (auto &it : pass_register) {
@@ -796,9 +878,11 @@ struct HelpPass : public Pass {
 
 				// dump command help
 				std::ostringstream buf;
-				log_streams.push_back(&buf);
-				pass->help();
-				log_streams.pop_back();
+				{
+					auto log_scope = logger().sink_scope();
+					logger().add_sink<StreamLogSink>(buf);
+					pass->help();
+				}
 				std::stringstream ss;
 				ss << buf.str();
 
@@ -911,10 +995,19 @@ struct HelpPass : public Pass {
 				}
 			}
 
+			// fix path
+			string source_file = pass->location.file_name();
+			bool has_source = source_file.compare("unknown") != 0;
+			std::filesystem::path source_path;
+			auto skip_source_group = false;
+
+			if (has_source) {
+				source_path = fixup_source_path(pass->location.file_name(), source_root, &skip_source_group);
+				source_file = source_path.string();
+			}
+
 			// attempt auto group
 			if (!cmd_help.has_group()) {
-				string source_file = pass->location.file_name();
-				bool has_source = source_file.compare("unknown") != 0;
 				if (pass->internal_flag)
 					cmd_help.group = "internal";
 				else if (source_file.find("backends/") == 0 || (!has_source && name.find("read_") == 0))
@@ -922,10 +1015,19 @@ struct HelpPass : public Pass {
 				else if (source_file.find("frontends/") == 0 || (!has_source && name.find("write_") == 0))
 					cmd_help.group = "frontends";
 				else if (has_source) {
-					auto last_slash = source_file.find_last_of('/');
-					if (last_slash != string::npos) {
-						auto parent_path = source_file.substr(0, last_slash);
-						cmd_help.group = parent_path;
+					if (source_path.has_parent_path() && !skip_source_group) {
+						// limited to two levels of auto path grouping
+						// e.g. passes/opt/dff/opt_dff.cc -> passes/opt
+						std::filesystem::path parent_path;
+						for (auto path : source_path.parent_path()) {
+							if (parent_path.empty()) {
+								parent_path = path;
+							} else {
+								parent_path /= path;
+								break;
+							}
+						}
+						cmd_help.group = parent_path.string();
 					}
 				}
 				// implicit !has_source
@@ -951,10 +1053,10 @@ struct HelpPass : public Pass {
 			json.entry("title", title);
 			json.name("content"); json.begin_array();
 			for (auto &content : cmd_help)
-				json.value(content.to_json());
+				json.value(content.to_json(source_root));
 			json.end_array();
 			json.entry("group", cmd_help.group);
-			json.entry("source_file", pass->location.file_name());
+			json.entry("source_file", source_file);
 			json.entry("source_line", pass->location.line());
 			json.entry("source_func", pass->location.function_name());
 			json.entry("experimental_flag", pass->experimental_flag);
@@ -975,16 +1077,18 @@ struct HelpPass : public Pass {
 		json.entry("generator", yosys_maybe_version());
 
 		dict<string, vector<string>> groups;
-		dict<string, pair<SimHelper, CellType>> cells;
+		dict<string, pair<SimHelper, StaticCellTypes::CellTableBuilder::CellInfo>> cells;
 
 		// iterate over cells
 		bool raise_error = false;
-		for (auto &it : yosys_celltypes.cell_types) {
-			auto name = it.first.str();
+		for (auto it : StaticCellTypes::builder.cells) {
+			if (!StaticCellTypes::categories.is_known(it.type))
+				continue;
+			auto name = ID::str(it.type);
 			if (cell_help_messages.contains(name)) {
 				auto cell_help = cell_help_messages.get(name);
 				groups[cell_help.group].emplace_back(name);
-				auto cell_pair = pair<SimHelper, CellType>(cell_help, it.second);
+				auto cell_pair = pair<SimHelper, StaticCellTypes::CellTableBuilder::CellInfo>(cell_help, it);
 				cells.emplace(name, cell_pair);
 			} else {
 				log("ERROR: Missing cell help for cell '%s'.\n", name);
@@ -1018,16 +1122,16 @@ struct HelpPass : public Pass {
 			json.name("code"); json.value(ch.code);
 			vector<string> inputs, outputs;
 			for (auto &input : ct.inputs)
-				inputs.push_back(input.str());
+				inputs.push_back(ID::str(input));
 			json.name("inputs"); json.value(inputs);
 			for (auto &output : ct.outputs)
-				outputs.push_back(output.str());
+				outputs.push_back(ID::str(output));
 			json.name("outputs"); json.value(outputs);
 			vector<string> properties;
 			// CellType properties
-			if (ct.is_evaluable) properties.push_back("is_evaluable");
-			if (ct.is_combinatorial) properties.push_back("is_combinatorial");
-			if (ct.is_synthesizable) properties.push_back("is_synthesizable");
+			if (ct.features.is_evaluable) properties.push_back("is_evaluable");
+			if (ct.features.is_combinatorial) properties.push_back("is_combinatorial");
+			if (ct.features.is_synthesizable) properties.push_back("is_synthesizable");
 			// SimHelper properties
 			size_t last = 0; size_t next = 0;
 			while ((next = ch.tags.find(", ", last)) != string::npos) {
@@ -1060,11 +1164,13 @@ struct HelpPass : public Pass {
 		if (args.size() == 2) {
 			if (args[1] == "-all") {
 				for (auto &it : pass_register) {
-					log("\n\n");
-					log("%s  --  %s\n", it.first, it.second->short_help);
-					for (size_t i = 0; i < it.first.size() + it.second->short_help.size() + 6; i++)
-						log("=");
 					log("\n");
+					log("\n");
+					log("%s  --  %s\n", it.first, it.second->short_help);
+					std::string msg;
+					for (size_t i = 0; i < it.first.size() + it.second->short_help.size() + 6; i++)
+						msg += '=';
+					log("%s\n", msg);
 					it.second->help();
 					log_warning_flags(it.second);
 				}
@@ -1088,9 +1194,11 @@ struct HelpPass : public Pass {
 				auto help_cell = cell_help_messages.get(args[1]);
 				if (is_code_getter(args[1])) {
 						log("\n");
-						log("%s\n", help_cell.code);
+						log_lines(help_cell.code);
 				} else {
-					log("\n    %s %s\n\n", help_cell.name, help_cell.ports);
+					log("\n");
+					log("    %s %s\n", help_cell.name, help_cell.ports);
+					log("\n");
 					if (help_cell.ver == "2" || help_cell.ver == "2a") {
 						if (help_cell.title != "") log("%s:\n", help_cell.title);
 						std::stringstream ss;
@@ -1099,11 +1207,12 @@ struct HelpPass : public Pass {
 							if (line != "::") log("%s\n", line);
 						}
 					} else if (help_cell.desc.length()) {
-						log("%s\n", help_cell.desc);
+						log_lines(help_cell.desc);
 					} else {
 						log("No help message for this cell type found.\n");
 					}
-					log("\nRun 'help %s+' to display the Verilog model for this cell type.\n", args[1]);
+					log("\n");
+					log("Run 'help %s+' to display the Verilog model for this cell type.\n", args[1]);
 					log("\n");
 				}
 			}

@@ -1,6 +1,10 @@
 Pattern Matcher Generator
 =========================
 
+**Deprecated:** pmgen is no longer used in-tree and may be removed as soon as
+Yosys 0.75. Write new pattern matchers in C++ with `kernel/matcher.h`, see
+`docs/source/yosys_internals/extending_yosys/pattern_matching.rst`.
+
 The program `pmgen.py` reads a `.pmg` (Pattern Matcher Generator) file and
 writes a header-only C++ library that implements that pattern matcher.
 
@@ -34,8 +38,8 @@ for the pattern`<pattern_name>` and calls the callback function for each found
 match:
 
     pm.run_foobar([&](){
-        log("found matching 'foo' cell: %s\n", log_id(pm.st.foo));
-        log("          with 'bar' cell: %s\n", log_id(pm.st.bar));
+        log("found matching 'foo' cell: %s\n", pm.st.foo);
+        log("          with 'bar' cell: %s\n", pm.st.bar);
     });
 
 The `.pmg` file declares matcher state variables that are accessible via the
@@ -158,7 +162,7 @@ in `select` lines.
 
 Index lines are using the `index <type> expr1 === expr2` syntax.  `expr1` is
 evaluated during matcher initialization and the same restrictions apply as for
-`select` expressions. `expr2` is evaluated when the match is calulated. It is a
+`select` expressions. `expr2` is evaluated when the match is calculated. It is a
 function of any state variables assigned to by previous blocks. Both expression
 are converted to the given type and compared for equality. Only cells for which
 all `index` statements in the block pass are considered by the match.

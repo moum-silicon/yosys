@@ -22,6 +22,7 @@
 // Computer Aided Verification - 30th International Conference, CAV 2018
 // https://cs.stanford.edu/people/niemetz/publication/2018/niemetzpreinerwolfbiere-cav18/
 
+#include "kernel/attributes/import_export.h"
 #include "kernel/rtlil.h"
 #include "kernel/register.h"
 #include "kernel/sigtools.h"
@@ -116,26 +117,36 @@ struct BtorWorker
 		info_lines.push_back(fmt.format(args...));
 	}
 
+	bool srcsym_taken(const string &sym)
+	{
+		return srcsymbols.count(sym) || module->count_id(module->twines().find("\\" + sym));
+	}
+
+	string uniquify_srcsym(string src)
+	{
+		if (srcsym_taken(src)) {
+			for (int i = 1;; i++) {
+				string s = stringf("%s-%d", src, i);
+				if (!srcsym_taken(s)) {
+					src = s;
+					break;
+				}
+			}
+		}
+		srcsymbols.insert(src);
+		return src;
+	}
+
 	template<typename T>
 	string getinfo(T *obj, bool srcsym = false)
 	{
-		string infostr = log_id(obj);
+		string infostr = obj->name.unescape();
 		if (!srcsym && !print_internal_names && infostr[0] == '$') return "";
-		if (obj->attributes.count(ID::src)) {
-			string src = obj->attributes.at(ID::src).decode_string().c_str();
+		if (obj->attributes.has_src()) {
+			string src = src_string(obj);
 			if (srcsym && infostr[0] == '$') {
 				std::replace(src.begin(), src.end(), ' ', '_');
-				if (srcsymbols.count(src) || module->count_id("\\" + src)) {
-					for (int i = 1;; i++) {
-						string s = stringf("%s-%d", src, i);
-						if (!srcsymbols.count(s) && !module->count_id("\\" + s)) {
-							src = s;
-							break;
-						}
-					}
-				}
-				srcsymbols.insert(src);
-				infostr = src;
+				infostr = uniquify_srcsym(std::move(src));
 			} else {
 				infostr += " ; " + src;
 			}
@@ -243,14 +254,14 @@ struct BtorWorker
 		if (cell_recursion_guard.count(cell)) {
 			string cell_list;
 			for (auto c : cell_recursion_guard)
-				cell_list += stringf("\n    %s", log_id(c));
-			log_error("Found topological loop while processing cell %s. Active cells:%s\n", log_id(cell), cell_list);
+				cell_list += stringf("\n    %s", c);
+			log_error("Found topological loop while processing cell %s. Active cells:%s\n", cell, cell_list);
 		}
 
 		cell_recursion_guard.insert(cell);
-		btorf_push(log_id(cell));
+		btorf_push(cell->name.unescape());
 
-		if (cell->type.in(ID($add), ID($sub), ID($mul), ID($and), ID($or), ID($xor), ID($xnor), ID($shl), ID($sshl), ID($shr), ID($sshr), ID($shift), ID($shiftx),
+		if (cell->type.in(ID($add), ID($sub), ID($mul), ID($and), ID($or), ID($xor), ID($xnor), ID($bweqx), ID($shl), ID($sshl), ID($shr), ID($sshr), ID($shift), ID($shiftx),
 				ID($concat), ID($_AND_), ID($_NAND_), ID($_OR_), ID($_NOR_), ID($_XOR_), ID($_XNOR_)))
 		{
 			string btor_op;
@@ -267,7 +278,7 @@ struct BtorWorker
 			if (cell->type == ID($concat)) btor_op = "concat";
 			if (cell->type == ID($_NAND_)) btor_op = "nand";
 			if (cell->type == ID($_NOR_)) btor_op = "nor";
-			if (cell->type.in(ID($xnor), ID($_XNOR_))) btor_op = "xnor";
+			if (cell->type.in(ID($xnor), ID($bweqx), ID($_XNOR_))) btor_op = "xnor";
 			log_assert(!btor_op.empty());
 
 			int width_ay = std::max(GetSize(cell->getPort(ID::A)), GetSize(cell->getPort(ID::Y)));
@@ -507,7 +518,7 @@ struct BtorWorker
 			goto okay;
 		}
 
-		if (cell->type.in(ID($not), ID($neg), ID($_NOT_), ID($pos), ID($buf), ID($_BUF_)))
+		if (cell->type.in(ID($not), ID($neg), ID($_NOT_), ID($pos), ID($buf), ID($_BUF_), ID($barrier)))
 		{
 			string btor_op;
 			if (cell->type.in(ID($not), ID($_NOT_))) btor_op = "not";
@@ -519,9 +530,9 @@ struct BtorWorker
 			int nid_a = get_sig_nid(cell->getPort(ID::A), width, a_signed);
 			SigSpec sig = sigmap(cell->getPort(ID::Y));
 
-			// the $pos/$buf cells just pass through, all other cells need an actual operation applied
+			// buffer cells just pass through, all other cells need an actual operation applied
 			int nid = nid_a;
-			if (!cell->type.in(ID($pos), ID($buf), ID($_BUF_)))
+			if (!cell->type.in(ID($pos), ID($buf), ID($_BUF_), ID($barrier)))
 			{
 				log_assert(!btor_op.empty());
 				int sid = get_bv_sid(width);
@@ -697,13 +708,13 @@ struct BtorWorker
 					ywmap_clock_bits[sig_c] |= negedge ? 2 : 1;
 			}
 
-			IdString symbol;
+			Wire *symbol = nullptr;
 
 			if (sig_q.is_wire()) {
 				Wire *w = sig_q.as_wire();
 				if (w->port_id == 0) {
 					statewires.insert(w);
-					symbol = w->name;
+					symbol = w;
 				}
 			}
 
@@ -723,12 +734,12 @@ struct BtorWorker
 			int sid = get_bv_sid(GetSize(sig_q));
 			int nid = next_nid++;
 
-			if (symbol.empty() || (!print_internal_names && symbol[0] == '$'))
+			if (symbol == nullptr || (!print_internal_names && !symbol->name.isPublic()))
 				btorf("%d state %d\n", nid, sid);
 			else
-				btorf("%d state %d %s\n", nid, sid, log_id(symbol));
+				btorf("%d state %d %s\n", nid, sid, symbol->name.unescape());
 
-			if (cell->get_bool_attribute(ID(clk2fflogic)))
+			if (cell->attributes.get_bool(ID(clk2fflogic)))
 				ywmap_state(cell->getPort(ID::D)); // For a clk2fflogic FF the named signal is the D input not the Q output
 			else
 				ywmap_state(sig_q);
@@ -744,6 +755,11 @@ struct BtorWorker
 			add_nid_sig(nid, sig_q);
 			goto okay;
 		}
+
+		if (cell->type.in(ID($allconst), ID($allseq)))
+			log_error("Unsupported cell type %s for cell %s.%s\n",
+					cell->type.unescape(), module, cell);
+
 
 		if (cell->type.in(ID($anyconst), ID($anyseq)))
 		{
@@ -790,7 +806,7 @@ struct BtorWorker
 		{
 			Mem *mem = mem_cells[cell];
 
-			int abits = ceil_log2(mem->size);
+			int abits = std::max(1, ceil_log2(mem->size)); // a one-entry memory still needs a one-bit address sort
 
 			bool asyncwr = false;
 			bool syncwr = false;
@@ -804,12 +820,12 @@ struct BtorWorker
 
 			if (asyncwr && syncwr)
 				log_error("Memory %s.%s has mixed async/sync write ports.\n",
-						log_id(module), log_id(mem->memid));
+						module, mem->memid.unescape());
 
 			for (auto &port : mem->rd_ports) {
 				if (port.clk_enable)
 					log_error("Memory %s.%s has sync read ports.  Please use memory_nordff to convert them first.\n",
-							log_id(module), log_id(mem->memid));
+							module, mem->memid.unescape());
 			}
 
 			int data_sid = get_bv_sid(mem->width);
@@ -868,10 +884,10 @@ struct BtorWorker
 			int nid = next_nid++;
 			int nid_head = nid;
 
-			if (mem->memid[0] == '$')
+			if (!mem->memid.isPublic())
 				btorf("%d state %d\n", nid, sid);
 			else
-				btorf("%d state %d %s\n", nid, sid, log_id(mem->memid));
+				btorf("%d state %d %s\n", nid, sid, mem->memid.unescape());
 
 			ywmap_state(cell);
 
@@ -948,21 +964,20 @@ struct BtorWorker
 
 		if (cell->type.in(ID($dffe), ID($sdff), ID($sdffe), ID($sdffce)) || cell->type.str().substr(0, 6) == "$_SDFF" || (cell->type.str().substr(0, 6) == "$_DFFE" && cell->type.str().size() == 10)) {
 			log_error("Unsupported cell type %s for cell %s.%s -- please run `dffunmap` before `write_btor`.\n",
-					log_id(cell->type), log_id(module), log_id(cell));
+					cell->type.unescape(), module, cell);
 		}
 		if (cell->type.in(ID($adff), ID($adffe), ID($aldff), ID($aldffe), ID($dffsr), ID($dffsre)) || cell->type.str().substr(0, 5) == "$_DFF" || cell->type.str().substr(0, 7) == "$_ALDFF") {
 			log_error("Unsupported cell type %s for cell %s.%s -- please run `async2sync; dffunmap` or `clk2fflogic` before `write_btor`.\n",
-					log_id(cell->type), log_id(module), log_id(cell));
+					cell->type.unescape(), module, cell);
 		}
 		if (cell->type.in(ID($sr), ID($dlatch), ID($adlatch), ID($dlatchsr)) || cell->type.str().substr(0, 8) == "$_DLATCH" || cell->type.str().substr(0, 5) == "$_SR_") {
 			log_error("Unsupported cell type %s for cell %s.%s -- please run `clk2fflogic` before `write_btor`.\n",
-					log_id(cell->type), log_id(module), log_id(cell));
+					cell->type.unescape(), module, cell);
 		}
 		log_error("Unsupported cell type %s for cell %s.%s.\n",
-				log_id(cell->type), log_id(module), log_id(cell));
-
+				cell->type.unescape(), module, cell);
 	okay:
-		btorf_pop(log_id(cell));
+		btorf_pop(cell->name.unescape());
 		cell_recursion_guard.erase(cell);
 	}
 
@@ -970,6 +985,20 @@ struct BtorWorker
 	{
 		int nid = -1;
 		sigmap.apply(sig);
+
+		if (GetSize(sig) == 0)
+		{
+			// A zero-width signal has no BTOR2 node (bit-vector sorts have a width of at least one),
+			// so it can only be used where the caller extends it: extending zero bits yields zeros,
+			// unsigned or signed. memory_map emits such operands on the $eq cell that decodes the
+			// zero-width address of a one-entry memory.
+			if (to_width <= 0)
+				log_error("Zero-width signal %s cannot be represented in BTOR2 (no target width).\n", log_signal(sig));
+			int sid = get_bv_sid(to_width);
+			nid = next_nid++;
+			btorf("%d zero %d\n", nid, sid);
+			return nid;
+		}
 
 		for (auto bit : sig)
 			if (bit == State::Sx)
@@ -1167,17 +1196,17 @@ struct BtorWorker
 			f(f), sigmap(module), module(module), verbose(verbose), single_bad(single_bad), cover_mode(cover_mode), print_internal_names(print_internal_names), info_filename(info_filename)
 	{
 		if (!info_filename.empty())
-			infof("name %s\n", log_id(module));
+			infof("name %s\n", module);
 
 		if (!ywmap_filename.empty())
 			ywmap_json.write_to_file(ywmap_filename);
 
 		memories = Mem::get_all_memories(module);
 
-		dict<IdString, Mem*> mem_dict;
+		dict<std::string, Mem*> mem_dict;
 		for (auto &mem : memories) {
 			mem.narrow();
-			mem_dict[mem.memid] = &mem;
+			mem_dict[mem.memid.str()] = &mem;
 		}
 		for (auto cell : module->cells())
 			if (cell->is_mem_cell())
@@ -1188,20 +1217,20 @@ struct BtorWorker
 		if (ywmap_json.active()) {
 			for (auto wire : module->wires())
 			{
-				auto gclk_attr = wire->attributes.find(ID::replaced_by_gclk);
-				if (gclk_attr == wire->attributes.end())
+				if (!wire->attributes.has(ID::replaced_by_gclk))
 					continue;
+				const Const &gclk_attr = wire->attributes.at(ID::replaced_by_gclk);
 				SigSpec sig = sigmap(wire);
-				if (gclk_attr->second == State::S1)
+				if (gclk_attr == State::S1)
 					ywmap_clock_bits[sig] |= 1;
-				else if (gclk_attr->second == State::S0)
+				else if (gclk_attr == State::S0)
 					ywmap_clock_bits[sig] |= 2;
 			}
 		}
 
 		for (auto wire : module->wires())
 		{
-			if (wire->attributes.count(ID::init)) {
+			if (wire->attributes.has(ID::init)) {
 				Const attrval = wire->attributes.at(ID::init);
 				for (int i = 0; i < GetSize(wire) && i < GetSize(attrval); i++)
 					if (attrval[i] == State::S0 || attrval[i] == State::S1)
@@ -1220,11 +1249,11 @@ struct BtorWorker
 			add_nid_sig(nid, sig);
 
 			if (!info_filename.empty()) {
-				auto gclk_attr = wire->attributes.find(ID::replaced_by_gclk);
-				if (gclk_attr != wire->attributes.end()) {
-					if (gclk_attr->second == State::S1)
+				if (wire->attributes.has(ID::replaced_by_gclk)) {
+					const Const &gclk_attr = wire->attributes.at(ID::replaced_by_gclk);
+					if (gclk_attr == State::S1)
 						info_clocks[nid] |= 1;
-					else if (gclk_attr->second == State::S0)
+					else if (gclk_attr == State::S0)
 						info_clocks[nid] |= 2;
 				}
 			}
@@ -1257,19 +1286,27 @@ struct BtorWorker
 			if (!wire->port_id || !wire->port_output)
 				continue;
 
-			btorf_push(stringf("output %s", log_id(wire)));
+			btorf_push(stringf("output %s", wire));
 
 			int nid = get_sig_nid(wire);
 			btorf("%d output %d%s\n", next_nid++, nid, getinfo(wire));
 
-			btorf_pop(stringf("output %s", log_id(wire)));
+			btorf_pop(stringf("output %s", wire));
 		}
 
 		for (auto cell : module->cells())
 		{
+			if (cell->type == ID($check))
+				log_error("Unsupported cell type %s for cell %s.%s -- please run `async2sync` or `clk2fflogic` before `write_btor`.\n",
+						cell->type.unescape(), module, cell);
+
+			if (cell->type.in(ID($live), ID($fair), ID($equiv)))
+				log_error("Unsupported cell type %s for cell %s.%s\n",
+						cell->type.unescape(), module, cell);
+
 			if (cell->type == ID($assume))
 			{
-				btorf_push(log_id(cell));
+				btorf_push(cell->name.unescape());
 
 				int sid = get_bv_sid(1);
 				int nid_a = get_sig_nid(cell->getPort(ID::A));
@@ -1284,12 +1321,12 @@ struct BtorWorker
 
 				if (ywmap_json.active()) ywmap_assumes.emplace_back(cell);
 
-				btorf_pop(log_id(cell));
+				btorf_pop(cell->name.unescape());
 			}
 
 			if (cell->type == ID($assert))
 			{
-				btorf_push(log_id(cell));
+				btorf_push(cell->name.unescape());
 
 				int sid = get_bv_sid(1);
 				int nid_a = get_sig_nid(cell->getPort(ID::A));
@@ -1313,12 +1350,12 @@ struct BtorWorker
 					}
 				}
 
-				btorf_pop(log_id(cell));
+				btorf_pop(cell->name.unescape());
 			}
 
 			if (cell->type == ID($cover) && cover_mode)
 			{
-				btorf_push(log_id(cell));
+				btorf_push(cell->name.unescape());
 
 				int sid = get_bv_sid(1);
 				int nid_a = get_sig_nid(cell->getPort(ID::A));
@@ -1334,16 +1371,16 @@ struct BtorWorker
 					btorf("%d bad %d%s\n", nid, nid_en_and_a, getinfo(cell, true));
 				}
 
-				btorf_pop(log_id(cell));
+				btorf_pop(cell->name.unescape());
 			}
 		}
 
 		for (auto wire : module->wires())
 		{
-			if (wire->port_id || wire->name[0] == '$')
+			if (wire->port_id || !wire->name.isPublic())
 				continue;
 
-			btorf_push(stringf("wire %s", log_id(wire)));
+			btorf_push(stringf("wire %s", wire));
 
 			int sid = get_bv_sid(GetSize(wire));
 			int nid = get_sig_nid(sigmap(wire));
@@ -1356,7 +1393,7 @@ struct BtorWorker
 			if (info_clocks.count(nid))
 				info_clocks[this_nid] |= info_clocks[nid];
 
-			btorf_pop(stringf("wire %s", log_id(wire)));
+			btorf_pop(stringf("wire %s", wire));
 			continue;
 		}
 
@@ -1370,14 +1407,14 @@ struct BtorWorker
 				int nid = it.first;
 				Cell *cell = it.second;
 
-				btorf_push(stringf("next %s", log_id(cell)));
+				btorf_push(stringf("next %s", cell));
 
 				SigSpec sig = sigmap(cell->getPort(ID::D));
 				int nid_q = get_sig_nid(sig);
 				int sid = get_bv_sid(GetSize(sig));
 				btorf("%d next %d %d %d%s\n", next_nid++, sid, nid, nid_q, getinfo(cell));
 
-				btorf_pop(stringf("next %s", log_id(cell)));
+				btorf_pop(stringf("next %s", cell));
 			}
 
 			vector<pair<int, Mem*>> mtodo;
@@ -1388,9 +1425,9 @@ struct BtorWorker
 				int nid = it.first;
 				Mem *mem = it.second;
 
-				btorf_push(stringf("next %s", log_id(mem->memid)));
+				btorf_push(stringf("next %s", mem->memid.unescape()));
 
-				int abits = ceil_log2(mem->size);
+				int abits = std::max(1, ceil_log2(mem->size)); // a one-entry memory still needs a one-bit address sort
 
 				int data_sid = get_bv_sid(mem->width);
 				int bool_sid = get_bv_sid(1);
@@ -1436,7 +1473,7 @@ struct BtorWorker
 				int nid2 = next_nid++;
 				btorf("%d next %d %d %d%s\n", nid2, sid, nid, nid_head, (mem->cell ? getinfo(mem->cell) : getinfo(mem->mem)));
 
-				btorf_pop(stringf("next %s", log_id(mem->memid)));
+				btorf_pop(stringf("next %s", mem->memid.unescape()));
 			}
 		}
 
@@ -1630,7 +1667,7 @@ struct BtorBackend : public Backend {
 			log_cmd_error("No top module found.\n");
 
 		*f << stringf("; BTOR description generated by %s for module %s.\n",
-				yosys_maybe_version(), log_id(topmod));
+				yosys_maybe_version(), topmod);
 
 		BtorWorker(*f, topmod, verbose, single_bad, cover_mode, print_internal_names, info_filename, ywmap_filename);
 

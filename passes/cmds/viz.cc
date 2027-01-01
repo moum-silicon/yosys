@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/sigtools.h"
 #include "kernel/log_help.h"
 
@@ -223,10 +224,10 @@ struct Graph {
 	bool update()
 	{
 		if (!dirty) {
-			log("    Largest non-term group sizes: ");
+			std::string message = "    Largest non-term group sizes: ";
 			for (int i = 0; i < config.large_group_count; i++)
-				log("%d%s", max_group_sizes[i], i+1 == config.large_group_count ? ".\n" : " ");
-
+				message += stringf("%d%s", max_group_sizes[i], i+1 == config.large_group_count ? "." : " ");
+			log("%s\n", message);
 			// log("    Mean and Root-Mean-Square group sizes: %.1f and %.1f\n", mean_group_size, rms_group_size);
 
 			return false;
@@ -279,7 +280,7 @@ struct Graph {
 
 	Graph(Module *module, const VizConfig &config) : module(module), config(config)
 	{
-		log("Running 'viz -%d' for module %s:\n", config.effort, log_id(module));
+		log("Running 'viz -%d' for module %s:\n", config.effort, module);
 		log("  Phase %d: Construct initial graph\n", phase_counter++);
 
 		SigMap sigmap(module);
@@ -703,22 +704,22 @@ struct VizWorker
 
 	void update_attrs()
 	{
-		IdString vg_id("\\vg");
+		IdString vg_id = module->twines().add("\\vg");
 		for (auto c : module->cells())
-			c->attributes.erase(vg_id);
+			remove_attribute(c, vg_id);
 		for (auto g : graph.nodes) {
-			for (auto name : g->names()) {
-				auto w = module->wire(name);
-				auto c = module->cell(name);
-				if (w) w->attributes[vg_id] = g->index;
-				if (c) c->attributes[vg_id] = g->index;
+			for (auto ref : g->names()) {
+				auto w = module->wire(ref);
+				auto c = module->cell(ref);
+				if (w) import_attribute(w, vg_id, g->index);
+				if (c) import_attribute(c, vg_id, g->index);
 			}
 		}
 	}
 
 	void write_dot(FILE *f)
 	{
-		fprintf(f, "digraph \"%s\" {\n", log_id(module));
+		fprintf(f, "digraph \"%s\" {\n", module->name.unescape().c_str());
 		fprintf(f, "  rankdir = LR;\n");
 
 		dict<GraphNode*, std::vector<std::vector<std::string>>> extra_lines;
@@ -734,7 +735,7 @@ struct VizWorker
 			buffer.emplace_back();
 
 			for (auto name : g->names())
-				buffer.back().push_back(log_id(name));
+				buffer.back().push_back(module->twines().unescaped_str(name));
 
 			std::sort(buffer.back().begin(), buffer.back().end());
 			std::sort(buffer.begin(), buffer.end());
@@ -782,7 +783,7 @@ struct VizWorker
 				g->names().sort();
 				std::string label; // = stringf("vg=%d\\n", g->index);
 				for (auto n : g->names())
-					label = label + (label.empty() ? "" : "\\n") + log_id(n);
+					label = label + (label.empty() ? "" : "\\n") + PooledName(module, n).unescape();
 				fprintf(f, "\tn%d [shape=rectangle,label=\"%s\"];\n", g->index, label.c_str());
 			} else {
 				std::string label = stringf("vg=%d | %d cells", g->index, GetSize(g->names()));
@@ -898,7 +899,7 @@ struct VizPass : public Pass {
 		log_header(design, "Generating Graphviz representation of design.\n");
 		log_push();
 
-#if defined(_WIN32) || defined(YOSYS_DISABLE_SPAWN)
+#if defined(_WIN32) || !defined(YOSYS_ENABLE_SPAWN)
 		std::string format = "dot";
 		std::string prefix = "show";
 #else
@@ -1029,13 +1030,13 @@ struct VizPass : public Pass {
 			std::string cmd = stringf(DOT_CMD, format, dot_file, out_file, out_file, out_file);
 			#undef DOT_CMD
 			log("Exec: %s\n", cmd);
-			#if !defined(YOSYS_DISABLE_SPAWN)
+			#if defined(YOSYS_ENABLE_SPAWN)
 				if (run_command(cmd) != 0)
 					log_cmd_error("Shell command failed!\n");
 			#endif
 		}
 
-		#if defined(YOSYS_DISABLE_SPAWN)
+		#if !defined(YOSYS_ENABLE_SPAWN)
 			log_assert(viewer_exe.empty() && !format.empty());
 		#else
 		if (!viewer_exe.empty()) {

@@ -118,6 +118,29 @@ endmodule
 
 //  |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
 //-
+//-     $barrier (A, Y)
+//* group unary
+//-
+//- A coarse-grain buffer cell type that acts as a barrier for optimizations.
+//- Optimization passes are forbidden from rewriting patterns that include
+//- this cell (by merging, constant propagation etc) with the exception of
+//- opt_clean that can remove it if the output is unused.
+//-
+module \$barrier (A, Y);
+
+parameter WIDTH = 0;
+
+input [WIDTH-1:0] A;
+output [WIDTH-1:0] Y;
+
+assign Y = A;
+
+endmodule
+
+// --------------------------------------------------------
+
+//  |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
+//-
 //-     $neg (A, Y)
 //* group unary
 //-
@@ -476,7 +499,7 @@ endmodule
 //-     $sshl (A, B, Y)
 //* group binary
 //-
-//- An arithmatic shift-left operation. 
+//- An arithmatic shift-left operation.
 //- This corresponds to the Verilog '<<<' operator.
 //-
 module \$sshl (A, B, Y);
@@ -720,7 +743,7 @@ endmodule
 //-     $lt (A, B, Y)
 //* group binary
 //-
-//- A less-than comparison between inputs 'A' and 'B'. 
+//- A less-than comparison between inputs 'A' and 'B'.
 //- This corresponds to the Verilog '<' operator.
 //-
 module \$lt (A, B, Y);
@@ -752,7 +775,7 @@ endmodule
 //-     $le (A, B, Y)
 //* group binary
 //-
-//- A less-than-or-equal-to comparison between inputs 'A' and 'B'. 
+//- A less-than-or-equal-to comparison between inputs 'A' and 'B'.
 //- This corresponds to the Verilog '<=' operator.
 //-
 module \$le (A, B, Y);
@@ -784,7 +807,7 @@ endmodule
 //-     $eq (A, B, Y)
 //* group binary
 //-
-//- An equality comparison between inputs 'A' and 'B'. 
+//- An equality comparison between inputs 'A' and 'B'.
 //- This corresponds to the Verilog '==' operator.
 //-
 module \$eq (A, B, Y);
@@ -816,7 +839,7 @@ endmodule
 //-     $ne (A, B, Y)
 //* group binary
 //-
-//- An inequality comparison between inputs 'A' and 'B'. 
+//- An inequality comparison between inputs 'A' and 'B'.
 //- This corresponds to the Verilog '!=' operator.
 //-
 module \$ne (A, B, Y);
@@ -944,7 +967,7 @@ endmodule
 //-     $gt (A, B, Y)
 //* group binary
 //-
-//- A greater-than comparison between inputs 'A' and 'B'. 
+//- A greater-than comparison between inputs 'A' and 'B'.
 //- This corresponds to the Verilog '>' operator.
 //-
 module \$gt (A, B, Y);
@@ -1477,7 +1500,7 @@ endmodule
 //-     $pow (A, B, Y)
 //* group binary
 //-
-//- Exponentiation of an input (Y = A ** B). 
+//- Exponentiation of an input (Y = A ** B).
 //- This corresponds to the Verilog '**' operator.
 //-
 `ifndef SIMLIB_NOPOW
@@ -1690,11 +1713,12 @@ endmodule
 
 // --------------------------------------------------------
 //* ver 2
-//* title Priority-encoded multiplexer
+//* title Parallel one-hot multiplexer
 //* group mux
 //* tags x-output
 //- Selects between 'slices' of B where each slice corresponds to a single bit
-//- of S. Outputs A when all bits of S are low.
+//- of S. Outputs A when all bits of S are low. Outputs 'x' when more than one
+//- bit of S is high.
 //-
 module \$pmux (A, B, S, Y);
 
@@ -1809,7 +1833,7 @@ endmodule
 //-
 //-     $tribuf (A, EN, Y)
 //-
-//- A tri-state buffer. 
+//- A tri-state buffer.
 //- This buffer conditionally drives the output with the value of the input
 //- based on the enable signal.
 //-
@@ -1852,6 +1876,10 @@ input [DST_WIDTH-1:0] DST;
 localparam SD = SRC_DST_PEN ? (SRC_DST_POL ? 1 : 2) : 0;
 
 `ifdef SIMLIB_SPECIFY
+`define TIMING
+`endif // SIMLIB_SPECIFY
+
+`ifdef TIMING
 specify
 	if (EN && SD==0 && !FULL) (SRC  => DST) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
 	if (EN && SD==0 &&  FULL) (SRC  *> DST) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
@@ -1860,7 +1888,7 @@ specify
 	if (EN && SD==2 && !FULL) (SRC -=> DST) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
 	if (EN && SD==2 &&  FULL) (SRC -*> DST) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
 endspecify
-`endif
+`endif // TIMING
 
 endmodule
 
@@ -1898,7 +1926,7 @@ localparam ED = EDGE_EN     ? (EDGE_POL    ? 1 : 2) : 0;
 localparam SD = SRC_DST_PEN ? (SRC_DST_POL ? 1 : 2) : 0;
 localparam DD = DAT_DST_PEN ? (DAT_DST_POL ? 1 : 2) : 0;
 
-`ifdef SIMLIB_SPECIFY
+`ifdef TIMING
 specify
 	// DD=0
 
@@ -1969,14 +1997,14 @@ specify
 	if (EN && DD==2 && SD==2 && ED==2 && !FULL) (negedge SRC -=> (DST -: DAT)) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
 	if (EN && DD==2 && SD==2 && ED==2 &&  FULL) (negedge SRC -*> (DST -: DAT)) = (T_RISE_MIN:T_RISE_TYP:T_RISE_MAX, T_FALL_MIN:T_FALL_TYP:T_FALL_MAX);
 endspecify
-`endif
+`endif // TIMING
 
 endmodule
 
 // --------------------------------------------------------
 //* group spec
 
-module \$specrule (EN_SRC, EN_DST, SRC, DST);
+module \$specrule (SRC_EN, DST_EN, SRC, DST);
 
 parameter TYPE = "";
 parameter T_LIMIT = 0;
@@ -1991,15 +2019,15 @@ parameter SRC_POL = 0;
 parameter DST_PEN = 0;
 parameter DST_POL = 0;
 
-input EN_SRC, EN_DST;
+input SRC_EN, DST_EN;
 input [SRC_WIDTH-1:0] SRC;
 input [DST_WIDTH-1:0] DST;
 
-`ifdef SIMLIB_SPECIFY
+`ifdef TIMING
 specify
 	// TBD
 endspecify
-`endif
+`endif // TIMING
 
 endmodule
 
@@ -2169,7 +2197,7 @@ parameter WIDTH = 0;
 input [WIDTH-1:0] D;
 output reg [WIDTH-1:0] Q;
 
-initial Q <= 'bx;
+initial Q = 'bx;
 
 always @(`SIMLIB_GLOBAL_CLOCK) begin
 	Q <= D;

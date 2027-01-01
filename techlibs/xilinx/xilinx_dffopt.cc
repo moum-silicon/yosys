@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/transfer.h"
 #include "kernel/sigtools.h"
 
 USING_YOSYS_NAMESPACE
@@ -131,7 +132,7 @@ struct XilinxDffOptPass : public Pass {
 
 		for (auto module : design->selected_modules())
 		{
-			log("Optimizing FFs in %s.\n", log_id(module));
+			log("Optimizing FFs in %s.\n", module);
 
 			SigMap sigmap(module);
 			dict<SigBit, pair<LutData, Cell *>> bit_to_lut;
@@ -143,7 +144,7 @@ struct XilinxDffOptPass : public Pass {
 				for (auto port : cell->connections())
 					for (auto bit : port.second)
 						bit_uses[sigmap(bit)]++;
-				if (cell->get_bool_attribute(ID::keep))
+				if (cell->attributes.get_bool(ID::keep))
 					continue;
 				if (cell->type == ID(INV)) {
 					SigBit sigout = sigmap(cell->getPort(ID::O));
@@ -195,7 +196,7 @@ lut_sigin_done:
 					// Not a FF.
 					continue;
 				}
-				if (cell->get_bool_attribute(ID::keep))
+				if (cell->attributes.get_bool(ID::keep))
 					continue;
 
 				// Don't bother if D has more than one use.
@@ -305,7 +306,7 @@ unmap:
 				if (worthy_post_r) ports += " + R";
 				if (worthy_post_s) ports += " + S";
 				if (worthy_post_ce) ports += " + CE";
-				log("  Merging D%s LUTs for %s/%s (%d -> %d)\n", ports, log_id(cell), log_id(sig_Q.wire), GetSize(lut_d.second), GetSize(final_lut.second));
+				log("  Merging D%s LUTs for %s/%s (%d -> %d)\n", ports, cell, sig_Q.wire, GetSize(lut_d.second), GetSize(final_lut.second));
 
 				// Okay, we're doing it.  Unmap ports.
 				if (worthy_post_r) {
@@ -343,7 +344,7 @@ unmap:
 					default:
 						log_assert(!"unknown lut size");
 				}
-				lut_cell->attributes = cell_d->attributes;
+				copy_attributes(lut_cell, cell_d);
 				Wire *lut_out = module->addWire(NEW_ID);
 				lut_cell->setParam(ID::INIT, final_lut.first);
 				cell->setPort(ID::D, lut_out);
@@ -365,4 +366,3 @@ unmap:
 } XilinxDffOptPass;
 
 PRIVATE_NAMESPACE_END
-

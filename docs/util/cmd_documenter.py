@@ -8,6 +8,7 @@ import re
 
 from typing import Any
 from sphinx.application import Sphinx
+from sphinx.environment import BuildEnvironment
 from sphinx.ext import autodoc
 from sphinx.ext.autodoc import Documenter
 from sphinx.util import logging
@@ -78,7 +79,18 @@ class YosysCmd:
         self.source_func = source_func
         self.experimental_flag = experimental_flag
         self.internal_flag = internal_flag
-    
+
+def get_cmds_obj(cmds_json: Path) -> dict[str, dict[str, dict[str]]]:
+    try:
+        with open(cmds_json, "r") as f:
+            return json.loads(f.read())
+    except FileNotFoundError:
+        logger.warning(
+            f"unable to find cmd lib at {cmds_json}",
+            type = 'cmdref',
+            subtype = 'cmd_lib'
+        )
+        return {}
 class YosysCmdGroupDocumenter(Documenter):
     objtype = 'cmdgroup'
     priority = 10
@@ -98,21 +110,11 @@ class YosysCmdGroupDocumenter(Documenter):
     def cmd_lib(self) -> dict[str, list[str] | dict[str]]:
         if not self.__cmd_lib:
             self.__cmd_lib = {}
-            cmds_obj: dict[str, dict[str, dict[str]]]
-            try:
-                with open(self.config.cmds_json, "r") as f:
-                    cmds_obj = json.loads(f.read())
-            except FileNotFoundError:
-                logger.warning(
-                    f"unable to find cmd lib at {self.config.cmds_json}",
-                    type = 'cmdref',
-                    subtype = 'cmd_lib'
-                )
-                cmds_obj = {}
+            cmds_obj = get_cmds_obj(self.config.cmds_json)
             for (name, obj) in cmds_obj.get(self.lib_key, {}).items():
                 self.__cmd_lib[name] = obj
         return self.__cmd_lib
-    
+
     @classmethod
     def can_document_member(
         cls,
@@ -128,7 +130,7 @@ class YosysCmdGroupDocumenter(Documenter):
             self.content_indent = ''
         self.fullname = self.modname = self.name
         return True
-    
+
     def import_object(self, raiseerror: bool = False) -> bool:
         # get cmd
         try:
@@ -140,19 +142,19 @@ class YosysCmdGroupDocumenter(Documenter):
 
         self.real_modname = self.modname
         return True
-    
+
     def get_sourcename(self) -> str:
         return self.env.doc2path(self.env.docname)
-    
+
     def format_name(self) -> str:
         return self.options.caption or ''
 
     def format_signature(self, **kwargs: Any) -> str:
         return self.modname
-    
+
     def add_directive_header(self, sig: str) -> None:
         pass
-    
+
     def add_content(self, more_content: Any | None) -> None:
         pass
 
@@ -249,6 +251,13 @@ class YosysCmdGroupDocumenter(Documenter):
             else:
                 logger.warning(log_msg, type = 'cmdref')
             return
+        elif self.lib_key == 'groups':
+            doc2group: dict[str, set[str]] = self.env.domaindata['cmd']['doc2group']
+            try:
+                doc_groups = doc2group[self.env.docname]
+            except KeyError:
+                doc2group[self.env.docname] = doc_groups = set()
+            doc_groups.add(self.name)
 
         # check __module__ of object (for members not given explicitly)
         # if check_module:
@@ -323,7 +332,7 @@ class YosysCmdDocumenter(YosysCmdGroupDocumenter):
             return self.object.source_file
         except AttributeError:
             return super().get_sourcename()
-    
+
     def format_name(self) -> str:
         return self.object.name
 
@@ -347,7 +356,7 @@ class YosysCmdDocumenter(YosysCmdGroupDocumenter):
 
         if self.options.noindex:
             self.add_line('   :noindex:', source_name)
-    
+
     def add_content(self, more_content: Any | None) -> None:
         # set sourcename and add content from attribute documentation
         domain = getattr(self, 'domain', self.objtype)
@@ -431,13 +440,29 @@ class YosysCmdRstDocumenter(YosysCmdDocumenter):
         self.indent += self.content_indent
         super().add_content(more_content)
 
+def purge_doc_groups(app: Sphinx, env: BuildEnvironment, docname: str):
+    doc2group: dict[str, set[str]] = env.domaindata['cmd']['doc2group']
+    doc2group.pop(docname, None)
+
+def check_doc_groups(app: Sphinx, env: BuildEnvironment):
+    doc2group: dict[str, set[str]] = env.domaindata['cmd']['doc2group']
+    all_groups: set[str] = set()
+    for groups in doc2group.values():
+        all_groups.update(groups)
+    cmds_obj = get_cmds_obj(app.config.cmds_json)
+    for group in cmds_obj['groups'].keys():
+        if group not in all_groups:
+            logger.warning(f"Undocumented cmd group {group!r}")
+
 def setup(app: Sphinx) -> dict[str, Any]:
     app.add_config_value('cmds_json', False, 'html', [Path, PosixPath, WindowsPath])
     app.setup_extension('sphinx.ext.autodoc')
+    app.connect('env-purge-doc', purge_doc_groups)
+    app.connect('env-updated', check_doc_groups)
     app.add_autodocumenter(YosysCmdGroupDocumenter)
     app.add_autodocumenter(YosysCmdDocumenter)
     app.add_autodocumenter(YosysCmdRstDocumenter)
     return {
-        'version': '2',
+        'version': '3',
         'parallel_read_safe': True,
     }

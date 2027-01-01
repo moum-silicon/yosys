@@ -17,6 +17,7 @@
  *
  */
 
+#include "kernel/attributes/transfer.h"
 #include "kernel/log.h"
 #include "kernel/register.h"
 #include "kernel/rtlil.h"
@@ -128,7 +129,7 @@ struct QlBramMergeWorker {
 
 		// Create the new cell
 		RTLIL::Cell* merged = module->addCell(NEW_ID, merged_cell_type);
-		log_debug("Merging split BRAM cells %s and %s -> %s\n", log_id(bram1->name), log_id(bram2->name), log_id(merged->name));
+		log_debug("Merging split BRAM cells %s and %s -> %s\n", bram1, bram2, merged);
 
 		for (auto &it : param_map(false))
 		{
@@ -146,19 +147,17 @@ struct QlBramMergeWorker {
 			if (bram1->hasPort(it.first))
 				merged->setPort(it.second, bram1->getPort(it.first));
 			else
-				log_error("Can't find port %s on cell %s!\n", log_id(it.first), log_id(bram1->name));
+				log_error("Can't find port %s on cell %s!\n", PooledName(module, it.first).unescape(), bram1);
 		}
 		for (auto &it : port_map(true))
 		{
 			if (bram2->hasPort(it.first))
 				merged->setPort(it.second, bram2->getPort(it.first));
 			else
-				log_error("Can't find port %s on cell %s!\n", log_id(it.first), log_id(bram2->name));
+				log_error("Can't find port %s on cell %s!\n", PooledName(module, it.first).unescape(), bram2);
 		}
-		merged->attributes = bram1->attributes;
-		for (auto attr: bram2->attributes)
-			if (!merged->has_attribute(attr.first))
-				merged->attributes.insert(attr);
+		copy_attributes(merged, bram1);
+		absorb_attributes(merged, bram2);
 
 		// Remove the old cells
 		module->remove(bram1);
@@ -180,7 +179,7 @@ struct QlBramMergeWorker {
 };
 
 struct QlBramMergePass : public Pass {
-	
+
 	QlBramMergePass() : Pass("ql_bram_merge", "Infers QuickLogic k6n10f BRAM pairs that can operate independently") {}
 
 	void help() override

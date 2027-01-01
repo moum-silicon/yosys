@@ -23,31 +23,6 @@
 #include "kernel/yosys_common.h"
 #include "kernel/yosys.h"
 
-#ifdef YOSYS_ENABLE_HELP_SOURCE
-	#include <version>
-#	if __cpp_lib_source_location == 201907L
-		#include <source_location>
-		using std::source_location;
-		#define HAS_SOURCE_LOCATION
-#	elif defined(__has_include)
-#		if __has_include(<experimental/source_location>)
-			#include <experimental/source_location>
-			using std::experimental::source_location;
-			#define HAS_SOURCE_LOCATION
-#		endif
-#	endif
-#endif
-
-#ifndef HAS_SOURCE_LOCATION
-struct source_location { // dummy placeholder
-	int line() const { return 0; }
-	int column() const { return 0; }
-	const char* file_name() const { return "unknown"; }
-	const char* function_name() const { return "unknown"; }
-	static const source_location current(...) { return source_location(); }
-};
-#endif
-
 YOSYS_NAMESPACE_BEGIN
 
 // Track whether garbage collection is enabled. Garbage collection must be disabled
@@ -71,7 +46,7 @@ public:
 // Call from anywhere to request GC at the next safe point.
 void request_garbage_collection();
 
-// GC if GarbageCollectionGuard::is_enabled() and GC was requested.
+// GC the active design if GarbageCollectionGuard::is_enabled() and GC was requested.
 void try_collect_garbage();
 
 struct Pass
@@ -166,6 +141,10 @@ struct Frontend : Pass
 	static FILE *current_script_file;
 	static std::string last_here_document;
 
+	// script file and last line read from it
+	static std::string current_script_filename;
+	static int current_script_lineno;
+
 	std::string frontend_name;
 	Frontend(std::string name, std::string short_help = "** document me **",
 		source_location location = source_location::current());
@@ -205,6 +184,20 @@ extern void eval_select_op(vector<RTLIL::Selection> &work, const string &op, RTL
 extern std::map<std::string, Pass*> pass_register;
 extern std::map<std::string, Frontend*> frontend_register;
 extern std::map<std::string, Backend*> backend_register;
+
+struct TargetFamily {
+	std::string description;
+	std::vector<std::string> files;
+};
+
+struct Target {
+	std::string description;
+	std::map<std::string, TargetFamily> families;
+};
+
+extern std::map<std::string, Target> target_register;
+
+#define YOSYS_HAS_TARGET_REGISTER 1
 
 YOSYS_NAMESPACE_END
 

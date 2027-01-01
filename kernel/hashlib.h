@@ -55,14 +55,14 @@ namespace hashlib {
  * instead of pointers.
  */
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define HASHLIB_ATTRIBUTE_WARN_UNUSED __attribute__((warn_unused))
+#else
+#  define HASHLIB_ATTRIBUTE_WARN_UNUSED
+#endif
+
 const int hashtable_size_trigger = 2;
 const int hashtable_size_factor = 3;
-
-namespace legacy {
-	inline uint32_t djb2_add(uint32_t a, uint32_t b) {
-		return ((a << 5) + a) + b;
-	}
-};
 
 template<typename T>
 struct hash_ops;
@@ -89,13 +89,9 @@ public:
 		// traditionally 5381 is used as starting value for the djb2 hash
 		state = 5381;
 	}
-	static void set_fudge(hash_t f) {
-		fudge = f;
-	}
 
 private:
 	uint32_t state;
-	static uint32_t fudge;
 	// The XOR version of DJB2
 	[[nodiscard]]
 	static uint32_t djb2_xor(uint32_t a, uint32_t b) {
@@ -105,13 +101,13 @@ private:
 public:
 	void hash32(uint32_t i) {
 		state = djb2_xor(i, state);
-		state = mkhash_xorshift(fudge ^ state);
+		state = mkhash_xorshift(state);
 		return;
 	}
 	void hash64(uint64_t i) {
 		state = djb2_xor((uint32_t)(i & 0xFFFFFFFFULL), state);
 		state = djb2_xor((uint32_t)(i >> 32ULL), state);
-		state = mkhash_xorshift(fudge ^ state);
+		state = mkhash_xorshift(state);
 		return;
 	}
 	[[nodiscard]]
@@ -168,7 +164,7 @@ struct hash_ops {
 			return hash_ops<u_type>::hash_into((u_type) a, h);
 		} else if constexpr (std::is_pointer_v<T>) {
 			return hash_ops<uintptr_t>::hash_into((uintptr_t) a, h);
-		} else if constexpr (std::is_same_v<T, std::string>) {
+		} else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>) {
 			int size = a.size();
 			int i = 0;
 			while (i + 8 < size) {
@@ -402,7 +398,7 @@ private:
 };
 
 template<typename K, typename T, typename OPS>
-class dict {
+class HASHLIB_ATTRIBUTE_WARN_UNUSED dict {
 	struct entry_t
 	{
 		std::pair<K, T> udata;
@@ -417,6 +413,7 @@ class dict {
 	std::vector<int> hashtable;
 	std::vector<entry_t> entries;
 	OPS ops;
+	static_assert(std::is_nothrow_default_constructible_v<OPS>, "move ops are noexcept and default-construct OPS");
 
 #ifdef NDEBUG
 	static inline void do_assert(bool) { }
@@ -635,7 +632,7 @@ public:
 		do_rehash();
 	}
 
-	dict(dict &&other)
+	dict(dict &&other) noexcept
 	{
 		swap(other);
 	}
@@ -646,7 +643,7 @@ public:
 		return *this;
 	}
 
-	dict &operator=(dict &&other) {
+	dict &operator=(dict &&other) noexcept {
 		clear();
 		swap(other);
 		return *this;
@@ -877,7 +874,7 @@ public:
 };
 
 template<typename K, typename OPS>
-class pool
+class HASHLIB_ATTRIBUTE_WARN_UNUSED pool
 {
 	template<typename, int, typename> friend class idict;
 
@@ -895,6 +892,7 @@ protected:
 	std::vector<int> hashtable;
 	std::vector<entry_t> entries;
 	OPS ops;
+	static_assert(std::is_nothrow_default_constructible_v<OPS>, "move ops are noexcept and default-construct OPS");
 
 #ifdef NDEBUG
 	static inline void do_assert(bool) { }
@@ -1085,7 +1083,7 @@ public:
 		do_rehash();
 	}
 
-	pool(pool &&other)
+	pool(pool &&other) noexcept
 	{
 		swap(other);
 	}
@@ -1096,7 +1094,7 @@ public:
 		return *this;
 	}
 
-	pool &operator=(pool &&other) {
+	pool &operator=(pool &&other) noexcept {
 		clear();
 		swap(other);
 		return *this;
@@ -1257,7 +1255,7 @@ public:
 };
 
 template<typename K, int offset, typename OPS>
-class idict
+class HASHLIB_ATTRIBUTE_WARN_UNUSED idict
 {
 	pool<K, OPS> database;
 
@@ -1360,7 +1358,7 @@ public:
  * i-prefixed methods operate on indices in parents
 */
 template<typename K, typename OPS>
-class mfp
+class HASHLIB_ATTRIBUTE_WARN_UNUSED mfp
 {
 	idict<K, 0, OPS> database;
 	class AtomicParent {

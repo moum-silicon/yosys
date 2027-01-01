@@ -18,6 +18,7 @@
  */
 
 #include "kernel/rtlil.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/register.h"
 #include "kernel/sigtools.h"
 #include "kernel/celltypes.h"
@@ -43,6 +44,8 @@ struct JnyWriter
         // dict<T, V> and then coalesce_cells needs to be updated
         // but for now for the PoC this looks to be sufficient
         std::unordered_map<std::string, std::vector<Cell*>> _cells{};
+
+        Design *_design = nullptr;
 
         bool _include_connections;
         bool _include_attributes;
@@ -91,7 +94,7 @@ struct JnyWriter
         {
             _cells.clear();
             for (auto cell : mod->cells()) {
-                const auto cell_type = escape_string(RTLIL::unescape_id(cell->type));
+                const auto cell_type = escape_string(cell->type.unescape());
 
                 if (_cells.find(cell_type) == _cells.end())
                     _cells.emplace(cell_type, std::vector<Cell*>());
@@ -120,6 +123,7 @@ struct JnyWriter
     void write_metadata(Design *design, uint16_t indent_level = 0, std::string invk = "")
     {
         log_assert(design != nullptr);
+        _design = design;
 
         design->sort();
 
@@ -214,7 +218,7 @@ struct JnyWriter
     void write_cell_conn(const std::pair<RTLIL::IdString, RTLIL::SigSpec>& sig, uint16_t indent_level = 0) {
         const auto _indent = gen_indent(indent_level);
         f << _indent << "  {\n";
-        f << _indent << "    \"name\": \"" << escape_string(RTLIL::unescape_id(sig.first)) << "\",\n";
+        f << _indent << "    \"name\": \"" << escape_string(_design->twines().unescaped_str(sig.first)) << "\",\n";
         f << _indent << "    \"signals\": [\n";
 
         write_sigspec(sig.second, indent_level + 2);
@@ -232,7 +236,7 @@ struct JnyWriter
         const auto _indent = gen_indent(indent_level);
 
         f << _indent << "{\n";
-        f << stringf("  %s\"name\": \"%s\",\n", _indent, escape_string(RTLIL::unescape_id(mod->name)));
+        f << stringf("  %s\"name\": \"%s\",\n", _indent, escape_string(mod->name.unescape()));
         f << _indent << "  \"cell_sorts\": [\n";
 
         bool first_sort{true};
@@ -263,7 +267,7 @@ struct JnyWriter
         if (_include_attributes) {
             f << ",\n" << _indent << "  \"attributes\": {\n";
 
-            write_prams(mod->attributes, indent_level + 2);
+            write_prams(export_attributes(mod), indent_level + 2);
 
             f << "\n";
             f << _indent << "  }";
@@ -275,12 +279,12 @@ struct JnyWriter
         const auto _indent = gen_indent(indent_level);
 
         bool first_port{true};
-        for (auto con : port_cell->connections()) {
+        for (auto& con : port_cell->connections()) {
             if (!first_port)
                 f << ",\n";
 
             f << _indent << "  {\n";
-            f << stringf("    %s\"name\": \"%s\",\n", _indent, escape_string(RTLIL::unescape_id(con.first)));
+            f << stringf("    %s\"name\": \"%s\",\n", _indent, escape_string(_design->twines().unescaped_str(con.first)));
             f << _indent << "    \"direction\": \"";
             if (port_cell->input(con.first))
                 f << "i";
@@ -342,19 +346,19 @@ struct JnyWriter
         }
     }
 
-    void write_prams(dict<RTLIL::IdString, RTLIL::Const>& params, uint16_t indent_level = 0) {
+    template<typename Params>
+    void write_prams(const Params& params, uint16_t indent_level = 0) {
         const auto _indent = gen_indent(indent_level);
 
         bool first_param{true};
-        for (auto& param : params) {
+        for (auto& [name, param_val] : params) {
             if (!first_param)
                 f << stringf(",\n");
-            const auto param_val = param.second;
             if (!param_val.empty()) {
-                f << stringf("  %s\"%s\": ", _indent, escape_string(RTLIL::unescape_id(param.first)));
+                f << stringf("  %s\"%s\": ", _indent, escape_string(_design->twines().unescaped_str(name)));
                 write_param_val(param_val);
             } else {
-                f << stringf("  %s\"%s\": true", _indent, escape_string(RTLIL::unescape_id(param.first)));
+                f << stringf("  %s\"%s\": true", _indent, escape_string(_design->twines().unescaped_str(name)));
             }
 
             first_param = false;
@@ -366,7 +370,7 @@ struct JnyWriter
         log_assert(cell != nullptr);
 
         f << _indent << "  {\n";
-        f << stringf("    %s\"name\": \"%s\"", _indent, escape_string(RTLIL::unescape_id(cell->name)));
+        f << stringf("    %s\"name\": \"%s\"", _indent, escape_string(cell->name.unescape()));
 
         if (_include_connections) {
             f << ",\n" << _indent << "    \"connections\": [\n";
@@ -388,7 +392,7 @@ struct JnyWriter
         if (_include_attributes) {
             f << ",\n" << _indent << "    \"attributes\": {\n";
 
-            write_prams(cell->attributes, indent_level + 2);
+            write_prams(export_attributes(cell), indent_level + 2);
 
             f << "\n";
             f << _indent << "    }";
@@ -568,7 +572,7 @@ struct JnyPass : public Pass {
         if (!empty) {
             delete f;
         } else {
-            log("%s", buf.str());
+            log_lines(buf.str());
         }
     }
 

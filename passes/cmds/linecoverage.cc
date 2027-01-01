@@ -17,6 +17,7 @@
  *
  */
 
+#include "kernel/attributes/import_export.h"
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 
@@ -90,13 +91,14 @@ struct CoveragePass : public Pass {
 
 		std::map<std::string, std::set<int>> uncovered_lines;
 		std::map<std::string, std::set<int>> all_lines;
-		
+
 		for (auto module : design->modules())
 		{
-			log_debug("Module %s:\n", log_id(module));
+			log_debug("Module %s:\n", module);
 			for (auto wire: module->wires()) {
-				log_debug("%s\t%s\t%s\n", module->selected(wire) ? "*" : " ", wire->get_src_attribute(), log_id(wire->name));
-				for (auto src: wire->get_strpool_attribute(ID::src)) {
+				log_debug("%s\t%s\t%s\n", module->selected(wire) ? "*" : " ", src_string(wire), wire);
+				for (IdString loc : src_locations(wire)) {
+					std::string src = design->twines().str(loc);
 					auto filename = extract_src_filename(src);
 					if (filename.empty()) continue;
 					auto [begin, end] = extract_src_lines(src);
@@ -109,8 +111,9 @@ struct CoveragePass : public Pass {
 				}
 			}
 			for (auto cell: module->cells()) {
-				log_debug("%s\t%s\t%s\n", module->selected(cell) ? "*" : " ", cell->get_src_attribute(), log_id(cell->name));
-				for (auto src: cell->get_strpool_attribute(ID::src)) {
+				log_debug("%s\t%s\t%s\n", module->selected(cell) ? "*" : " ", src_string(cell), cell);
+				for (IdString loc : src_locations(cell)) {
+					std::string src = design->twines().str(loc);
 					auto filename = extract_src_filename(src);
 					if (filename.empty()) continue;
 					auto [begin, end] = extract_src_lines(src);
@@ -136,7 +139,7 @@ struct CoveragePass : public Pass {
 					fout << "DA:" << l << ",";
 					if (uncovered_lines.count(file_entry.first) && uncovered_lines[file_entry.first].count(l))
 						fout << "0";
-					else 
+					else
 						fout << "1";
 					fout << "\n";
 				}

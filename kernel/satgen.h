@@ -22,10 +22,8 @@
 
 #include "kernel/rtlil.h"
 #include "kernel/sigtools.h"
-#include "kernel/celltypes.h"
-#include "kernel/macc.h"
 
-#include "libs/ezsat/ezminisat.h"
+#include "libs/ezsat/ezsat.h"
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -59,6 +57,7 @@ struct SatSolver
 
 struct ezSatPtr : public std::unique_ptr<ezSAT> {
 	ezSatPtr() : unique_ptr<ezSAT>(yosys_satsolver->create()) { }
+	explicit ezSatPtr(SatSolver *solver) : unique_ptr<ezSAT>((solver ? solver : yosys_satsolver)->create()) { }
 };
 
 struct SatGen
@@ -74,6 +73,7 @@ struct SatGen
 	bool ignore_div_by_zero;
 	bool model_undef;
 	bool def_formal = false;
+	bool model_barriers = false;
 
 	SatGen(ezSAT *ez, const SigMap *sigmap, std::string prefix = std::string()) :
 			ez(ez), sigmap(sigmap), prefix(prefix), ignore_div_by_zero(false), model_undef(false)
@@ -101,7 +101,7 @@ struct SatGen
 				else
 					vec.push_back(bit == (undef_mode ? RTLIL::State::Sx : RTLIL::State::S1) ? ez->CONST_TRUE : ez->CONST_FALSE);
 			} else {
-				std::string wire_name = RTLIL::unescape_id(bit.wire->name);
+				std::string wire_name = bit.wire->name.unescape();
 				std::string name = pf +
 					(bit.wire->width == 1 ? wire_name : stringf("%s [%d]", wire_name, bit.offset));
 				vec.push_back(ez->frozen_literal(name));
@@ -289,8 +289,13 @@ struct SatGen
 		initstates[key] = true;
 	}
 
+	int trailingRunLength(const std::vector<int> &vec);
+	std::vector<int> accumulateProduct(std::vector<int> acc, std::vector<int> a, std::vector<int> b, bool subtract);
+
 	bool importCell(RTLIL::Cell *cell, int timestep = -1);
 };
+
+void report_missing_model(bool warn_only, RTLIL::Cell* cell);
 
 YOSYS_NAMESPACE_END
 
