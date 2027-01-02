@@ -99,7 +99,7 @@ Supported memory patterns
 
 Note that not all supported patterns are included in this document, of
 particular note is that combinations of multiple patterns should generally work.
-For example, `wbe`_ could be used in conjunction with any of the simple dual
+For example, :ref:`wbe` could be used in conjunction with any of the simple dual
 port (SDP) models.  In general if a hardware memory definition does not support
 a given configuration, additional logic will be instantiated to guarantee
 behaviour is consistent with simulation.
@@ -122,7 +122,7 @@ to four memory primitive classes available for selection:
   - Can handle arbitrary number and kind of read ports
 
 - LUT RAM (aka distributed RAM): uses LUT storage as RAM
-  
+
   - Supported on most FPGAs (with notable exception of ice40)
   - Usually has one synchronous write port, one or more asynchronous read ports
   - Small
@@ -141,7 +141,7 @@ to four memory primitive classes available for selection:
 - Huge RAM:
 
   - Only supported on several targets:
-    
+
     - Some Xilinx UltraScale devices (UltraRAM)
 
       - Two ports, both with mutually exclusive synchronous read and write
@@ -154,7 +154,7 @@ to four memory primitive classes available for selection:
       - Does not support initial data
 
     - Nexus (large RAM)
-      
+
       - Two ports, both with mutually exclusive synchronous read and write
       - Single clock
 
@@ -194,7 +194,7 @@ Most FPGA targets support initializing all kinds of memory to user-provided
 values.  If explicit initialization is not used the initial memory value is
 undefined.  Initial data can be provided by either initial statements writing
 memory cells one by one of ``$readmemh`` or ``$readmemb`` system tasks.  For an
-example pattern, see `sr_init`_.
+example pattern, see :ref:`sr_init`.
 
 .. _wbe:
 
@@ -304,7 +304,7 @@ Synchronous SDP with undefined collision behavior
 
 		if (read_enable) begin
 			read_data <= mem[read_addr];
-		
+
 		if (write_enable && read_addr == write_addr)
 			// this if block
 			read_data <= 'x;
@@ -322,7 +322,7 @@ Synchronous SDP with undefined collision behavior
 		if (write_enable)
 			mem[write_addr] <= write_data;
 
-		if (read_enable) 
+		if (read_enable)
 			read_data <= mem[read_addr];
 	end
 
@@ -446,7 +446,7 @@ Synchronous single-port RAM with write-first behavior
 		if (read_enable)
 			if (write_enable)
 				read_data <= write_data;
-			else 
+			else
 				read_data <= mem[addr];
 	end
 
@@ -731,8 +731,7 @@ Verific front-end.
 Synchronous SDP with write-first behavior via blocking assignments
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- Use `sdp_wf`_ for compatibility with Yosys
-  Verilog frontend.
+- Use :ref:`sdp_wf` for compatibility with Yosys Verilog frontend.
 
 .. code:: verilog
 
@@ -749,7 +748,7 @@ Synchronous SDP with write-first behavior via blocking assignments
 Asymmetric memories via part selection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- Build wide ports out of narrow ports instead (see `wide_sr`_) for
+- Build wide ports out of narrow ports instead (see :ref:`wide_sr`) for
   compatibility with Yosys Verilog frontend.
 
 .. code:: verilog
@@ -787,4 +786,3 @@ Asynchronous writes
 	end
 
 	assign read_data = mem[read_addr];
-

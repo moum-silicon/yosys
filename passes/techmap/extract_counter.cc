@@ -17,6 +17,7 @@
  *
  */
 
+#include "kernel/attributes/import_export.h"
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 #include "kernel/modtools.h"
@@ -326,12 +327,12 @@ int counter_tryextract(
 			return 24;
 		//Mux should have A driven by count Q, and B by muxy
 		//if A and B are swapped, CE polarity is inverted
-		if(sigmap(cemux->getPort(ID::B)) == muxy && 
+		if(sigmap(cemux->getPort(ID::B)) == muxy &&
 			sigmap(cemux->getPort(ID::A)) == sigmap(count_reg->getPort(ID::Q)))
 		{
 			extract.ce_inverted = false;
 		}
-		else if(sigmap(cemux->getPort(ID::A)) == muxy && 
+		else if(sigmap(cemux->getPort(ID::A)) == muxy &&
 				sigmap(cemux->getPort(ID::B)) == sigmap(count_reg->getPort(ID::Q)))
 		{
 			extract.ce_inverted = true;
@@ -486,7 +487,7 @@ int counter_tryextract(
 	{
 		//Register output net must have an INIT attribute equal to the count value
 		extract.rwire = cnout.as_wire();
-		if(extract.rwire->attributes.find(ID::init) == extract.rwire->attributes.end())
+		if(!extract.rwire->attributes.has(ID::init))
 			return 20;
 		int rinit = extract.rwire->attributes[ID::init].as_int();
 		if(rinit != extract.count_value)
@@ -496,7 +497,7 @@ int counter_tryextract(
 	{
 		//Register output net must not have an INIT attribute or it must be zero
 		extract.rwire = cnout.as_wire();
-		if(extract.rwire->attributes.find(ID::init) == extract.rwire->attributes.end())
+		if(!extract.rwire->attributes.has(ID::init))
 			return 0;
 		int rinit = extract.rwire->attributes[ID::init].as_int();
 		if(rinit != 0)
@@ -532,18 +533,18 @@ void counter_worker(
 	RTLIL::Wire* port_wire = port.as_wire();
 	bool force_extract = false;
 	bool never_extract = false;
-	string count_reg_src = port_wire->attributes[ID::src].decode_string().c_str();
-	if(port_wire->attributes.find(ID(COUNT_EXTRACT)) != port_wire->attributes.end())
+	string count_reg_src = src_string(port_wire);
+	if(port_wire->attributes.has(ID(COUNT_EXTRACT)))
 	{
-		pool<string> sa = port_wire->get_strpool_attribute(ID(COUNT_EXTRACT));
+		pool<string> sa = port_wire->attributes.get_strpool(ID(COUNT_EXTRACT));
 		string extract_value;
 		if(sa.size() >= 1)
 		{
 			extract_value = *sa.begin();
 			log("  Signal %s declared at %s has COUNT_EXTRACT = %s\n",
-				log_id(port_wire),
-				count_reg_src.c_str(),
-				extract_value.c_str());
+				port_wire,
+				count_reg_src,
+				extract_value);
 
 			if(extract_value == "FORCE")
 				force_extract = true;
@@ -553,7 +554,7 @@ void counter_worker(
 			{}	//default
 			else
 				log_error("  Illegal COUNT_EXTRACT value %s (must be one of FORCE, NO, AUTO)\n",
-					extract_value.c_str());
+					extract_value);
 		}
 	}
 
@@ -604,14 +605,14 @@ void counter_worker(
 		{
 			log_error(
 			"Counter extraction is set to FORCE on register %s, but a counter could not be inferred (%s)\n",
-			log_id(port_wire),
+			port_wire,
 			reasons[reason]);
 		}
 		return;
 	}
 
 	//Get new cell name
-	string countname = string("$COUNTx$") + log_id(extract.rwire->name.str());
+	string countname = string("$COUNTx$") + extract.rwire->name.unescape();
 
 	//Wipe all of the old connections to the ALU
 	cell->unsetPort(ID::A);
@@ -697,7 +698,7 @@ void counter_worker(
 	//Hook up any parallel outputs
 	for(auto load : extract.pouts)
 	{
-		log("    Counter has parallel output to cell %s port %s\n", log_id(load.cell->name), log_id(load.port));
+		log("    Counter has parallel output to cell %s port %s\n", cell, PooledName(load.cell->module, load.port).unescape());
 	}
 	if(extract.has_pout)
 	{
@@ -726,13 +727,13 @@ void counter_worker(
 	}
 	log("  Found %d-bit (%s) %s counter %s (counting %s %d) for register %s, declared at %s\n",
 		extract.width,
-		reset_type.c_str(),
+		reset_type,
 		extract.count_is_up ? "up" : "down",
-		countname.c_str(),
+		countname,
 		extract.count_is_up ? "to" : "from",
 		extract.count_value,
-		log_id(extract.rwire->name),
-		count_reg_src.c_str());
+		extract.rwire->name.unescape(),
+		count_reg_src);
 
 	//Optimize the counter
 	//If we have no parallel output, and we have redundant bits, shrink us
@@ -817,13 +818,13 @@ struct ExtractCounterPass : public Pass {
 				{
 					if(pouts[i] == ',')
 					{
-						settings.parallel_cells.insert(RTLIL::escape_id(tmp));
+						settings.parallel_cells.insert(design->twines().add(RTLIL::escape_id(tmp)));
 						tmp = "";
 					}
 					else
 						tmp += pouts[i];
 				}
-				settings.parallel_cells.insert(RTLIL::escape_id(tmp));
+				settings.parallel_cells.insert(design->twines().add(RTLIL::escape_id(tmp)));
 				continue;
 			}
 
@@ -887,13 +888,13 @@ struct ExtractCounterPass : public Pass {
 
 			for(auto cell : cells_to_remove)
 			{
-				//log("Removing cell %s\n", log_id(cell->name));
+				//log("Removing cell %s\n", cell);
 				module->remove(cell);
 			}
 
 			for(auto cpair : cells_to_rename)
 			{
-				//log("Renaming cell %s to %s\n", log_id(cpair.first->name), cpair.second);
+				//log("Renaming cell %s to %s\n", cpair.first, cpair.second);
 				module->rename(cpair.first, cpair.second);
 			}
 		}

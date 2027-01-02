@@ -1,9 +1,9 @@
 #ifndef VERILOG_LOCATION_H
 #define VERILOG_LOCATION_H
 
+#include "kernel/log.h"
+
 #include <memory>
-#include <string>
-#include <stack>
 #include <string>
 #include <sstream>
 
@@ -87,6 +87,10 @@ struct Location {
 		}
 
 		return oss.str();
+	}
+
+	YOSYS_NAMESPACE_PREFIX LogSourceLocation to_loc() const {
+		return YOSYS_NAMESPACE_PREFIX LogSourceLocation(begin.filename ? *(begin.filename) : "UNKNOWN", begin.line, begin.column, end.line, end.column);
 	}
 };
 

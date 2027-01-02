@@ -9,8 +9,7 @@ The extract pass
   with an instance of the module from the map file.
 - In a way the `extract` pass is the inverse of the techmap pass.
 
-.. todo:: add/expand supporting text, also mention custom pattern matching and
-   pmgen
+.. todo:: add/expand supporting text, also mention custom pattern matching
 
 Example code can be found in |code_examples/macc|_.
 
@@ -24,7 +23,7 @@ Example code can be found in |code_examples/macc|_.
 
 .. figure:: /_images/code_examples/macc/macc_simple_test_00a.*
     :class: width-helper invert-helper
-    
+
     before `extract`
 
 .. literalinclude:: /code_examples/macc/macc_simple_test.ys
@@ -33,7 +32,7 @@ Example code can be found in |code_examples/macc|_.
 
 .. figure:: /_images/code_examples/macc/macc_simple_test_00b.*
     :class: width-helper invert-helper
-    
+
     after `extract`
 
 .. literalinclude:: /code_examples/macc/macc_simple_test.v

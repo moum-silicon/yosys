@@ -526,8 +526,10 @@ static void run_edges_test(RTLIL::Design *design, bool verbose)
 				output_db.emplace_back(bits[i], xbits[i], ybits[i]);
 	}
 
-	if (verbose)
-		log("\nSAT solving for all edges:\n");
+	if (verbose) {
+		log("\n");
+		log("SAT solving for all edges:\n");
+	}
 
 	for (int i = 0; i < GetSize(input_db); i++)
 	{
@@ -571,7 +573,9 @@ static void run_edges_test(RTLIL::Design *design, bool verbose)
 
 static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::string uut_name, std::ofstream &vlog_file)
 {
-	log("Eval testing:%c", verbose ? '\n' : ' ');
+	std::string msg = "Eval testing:";
+	if (verbose)
+		log("%s\n", msg);
 
 	RTLIL::Module *gold_mod = design->module(ID(gold));
 	RTLIL::Module *gate_mod = design->module(ID(gate));
@@ -596,21 +600,25 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 		for (auto port : gold_mod->ports) {
 			RTLIL::Wire *wire = gold_mod->wire(port);
 			if (wire->port_input)
-				vlog_file << stringf("  reg [%d:0] %s;\n", GetSize(wire)-1, log_id(wire));
+				vlog_file << stringf("  reg [%d:0] %s;\n", GetSize(wire)-1, wire);
 			else
-				vlog_file << stringf("  wire [%d:0] %s_expr, %s_noexpr;\n", GetSize(wire)-1, log_id(wire), log_id(wire));
+				vlog_file << stringf("  wire [%d:0] %s_expr, %s_noexpr;\n", GetSize(wire)-1, wire, wire);
 		}
 
 		vlog_file << stringf("  %s_expr uut_expr(", uut_name);
-		for (int i = 0; i < GetSize(gold_mod->ports); i++)
-			vlog_file << stringf("%s.%s(%s%s)", i ? ", " : "", log_id(gold_mod->ports[i]), log_id(gold_mod->ports[i]),
+		for (int i = 0; i < GetSize(gold_mod->ports); i++) {
+			std::string port_name = gold_mod->twines().unescaped_str(gold_mod->ports[i]);
+			vlog_file << stringf("%s.%s(%s%s)", i ? ", " : "", port_name, port_name,
 					gold_mod->wire(gold_mod->ports[i])->port_input ? "" : "_expr");
+		}
 		vlog_file << stringf(");\n");
 
 		vlog_file << stringf("  %s_expr uut_noexpr(", uut_name);
-		for (int i = 0; i < GetSize(gold_mod->ports); i++)
-			vlog_file << stringf("%s.%s(%s%s)", i ? ", " : "", log_id(gold_mod->ports[i]), log_id(gold_mod->ports[i]),
+		for (int i = 0; i < GetSize(gold_mod->ports); i++) {
+			std::string port_name = gold_mod->twines().unescaped_str(gold_mod->ports[i]);
+			vlog_file << stringf("%s.%s(%s%s)", i ? ", " : "", port_name, port_name,
 					gold_mod->wire(gold_mod->ports[i])->port_input ? "" : "_noexpr");
+		}
 		vlog_file << stringf(");\n");
 
 		vlog_file << stringf("  task run;\n");
@@ -620,7 +628,6 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 
 	for (int i = 0; i < 64; i++)
 	{
-		log("%s", verbose ? "\n" : ".");
 		gold_ce.clear();
 		gate_ce.clear();
 
@@ -654,7 +661,7 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 			}
 
 			if (verbose)
-				log("%s: %s\n", log_id(gold_wire), log_signal(in_value));
+				log("%s: %s\n", gold_wire, log_signal(in_value));
 
 			in_sig.append(gold_wire);
 			in_val.append(in_value);
@@ -663,10 +670,10 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 			gate_ce.set(gate_wire, in_value);
 
 			if (vlog_file.is_open() && GetSize(in_value) > 0) {
-				vlog_file << stringf("      %s = 'b%s;\n", log_id(gold_wire), in_value.as_string());
+				vlog_file << stringf("      %s = 'b%s;\n", gold_wire, in_value.as_string());
 				if (!vlog_pattern_info.empty())
 					vlog_pattern_info += " ";
-				vlog_pattern_info += stringf("%s=%s", log_id(gold_wire), log_signal(in_value));
+				vlog_pattern_info += stringf("%s=%s", gold_wire, log_signal(in_value));
 			}
 		}
 
@@ -690,10 +697,10 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 			RTLIL::SigSpec gate_outval(gate_wire);
 
 			if (!gold_ce.eval(gold_outval))
-				log_error("Failed to eval %s in gold module.\n", log_id(gold_wire));
+				log_error("Failed to eval %s in gold module.\n", gold_wire);
 
 			if (!gate_ce.eval(gate_outval))
-				log_error("Failed to eval %s in gate module.\n", log_id(gate_wire));
+				log_error("Failed to eval %s in gate module.\n", gate_wire);
 
 			bool gold_gate_mismatch = false;
 			for (int i = 0; i < GetSize(gold_wire); i++) {
@@ -706,19 +713,19 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 			}
 
 			if (gold_gate_mismatch)
-				log_error("Mismatch in output %s: gold:%s != gate:%s\n", log_id(gate_wire), log_signal(gold_outval), log_signal(gate_outval));
+				log_error("Mismatch in output %s: gold:%s != gate:%s\n", gate_wire, log_signal(gold_outval), log_signal(gate_outval));
 
 			if (verbose)
-				log("%s: %s\n", log_id(gold_wire), log_signal(gold_outval));
+				log("%s: %s\n", gold_wire, log_signal(gold_outval));
 
 			out_sig.append(gold_wire);
 			out_val.append(gold_outval);
 
 			if (vlog_file.is_open()) {
 				vlog_file << stringf("      $display(\"[%s] %s expected: %%b, expr: %%b, noexpr: %%b\", %d'b%s, %s_expr, %s_noexpr);\n",
-						vlog_pattern_info.c_str(), log_id(gold_wire), GetSize(gold_outval), gold_outval.as_string().c_str(), log_id(gold_wire), log_id(gold_wire));
-				vlog_file << stringf("      if (%s_expr !== %d'b%s) begin $display(\"ERROR\"); $finish; end\n", log_id(gold_wire), GetSize(gold_outval), gold_outval.as_string());
-				vlog_file << stringf("      if (%s_noexpr !== %d'b%s) begin $display(\"ERROR\"); $finish; end\n", log_id(gold_wire), GetSize(gold_outval), gold_outval.as_string());
+						vlog_pattern_info, gold_wire, GetSize(gold_outval), gold_outval.as_string(), gold_wire, gold_wire);
+				vlog_file << stringf("      if (%s_expr !== %d'b%s) begin $display(\"ERROR\"); $finish; end\n", gold_wire, GetSize(gold_outval), gold_outval.as_string());
+				vlog_file << stringf("      if (%s_noexpr !== %d'b%s) begin $display(\"ERROR\"); $finish; end\n", gold_wire, GetSize(gold_outval), gold_outval.as_string());
 			}
 		}
 
@@ -737,10 +744,10 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 				log_error("Evaluating sat model 1 (no undef modeling) failed!\n");
 
 			if (verbose) {
-				log("SAT 1: ");
+				std::string message = "SAT 1: ";
 				for (int i = GetSize(out_sig)-1; i >= 0; i--)
-					log("%c", sat1_model_value.at(i) ? '1' : '0');
-				log("\n");
+					message += sat1_model_value.at(i) ? '1' : '0';
+				log("%s\n", message);
 			}
 
 			for (int i = 0; i < GetSize(out_sig); i++) {
@@ -772,10 +779,10 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 				log_error("Evaluating sat model 2 (undef modeling) failed!\n");
 
 			if (verbose) {
-				log("SAT 2: ");
+				std::string message = "SAT 2: ";
 				for (int i = GetSize(out_sig)-1; i >= 0; i--)
-					log("%c", sat2_model_value.at(GetSize(out_sig) + i) ? 'x' : sat2_model_value.at(i) ? '1' : '0');
-				log("\n");
+					message += sat2_model_value.at(GetSize(out_sig) + i) ? 'x' : sat2_model_value.at(i) ? '1' : '0';
+				log("%s\n", message);
 			}
 
 			for (int i = 0; i < GetSize(out_sig); i++) {
@@ -800,7 +807,7 @@ static void run_eval_test(RTLIL::Design *design, bool verbose, bool nosat, std::
 	}
 
 	if (!verbose)
-		log(" ok.\n");
+		log("%s ok.\n", msg);
 }
 
 struct TestCellPass : public Pass {
@@ -1076,6 +1083,13 @@ struct TestCellPass : public Pass {
 		cell_types[ID($_AOI4_)] = "ABCDYb";
 		cell_types[ID($_OAI4_)] = "ABCDYb";
 
+		auto find_type = [&](const std::string &s) -> IdString {
+			for (auto &it : cell_types)
+				if (ID::str(it.first) == s)
+					return it.first;
+			return IdString::Null;
+		};
+
 		for (; argidx < GetSize(args); argidx++)
 		{
 			if (args[argidx].rfind("-", 0) == 0)
@@ -1091,29 +1105,30 @@ struct TestCellPass : public Pass {
 			if (args[argidx].compare(0, 1, "/") == 0) {
 				std::vector<IdString> new_selected_cell_types;
 				for (auto it : selected_cell_types)
-					if (it != args[argidx].substr(1))
+					if (ID::str(it) != args[argidx].substr(1))
 						new_selected_cell_types.push_back(it);
 				new_selected_cell_types.swap(selected_cell_types);
 				continue;
 			}
 
-			if (cell_types.count(args[argidx]) == 0) {
+			IdString arg_type = find_type(args[argidx]);
+			if (arg_type == IdString::Null) {
 				std::string cell_type_list;
 				int charcount = 100;
 				for (auto &it : cell_types) {
 					if (charcount > 60) {
-						cell_type_list += stringf("\n%s", + log_id(it.first));
+						cell_type_list += stringf("\n%s", ID::str(it.first));
 						charcount = 0;
 					} else
-						cell_type_list += stringf(" %s", log_id(it.first));
-					charcount += GetSize(it.first);
+						cell_type_list += stringf(" %s", ID::str(it.first));
+					charcount += GetSize(ID::str(it.first));
 				}
 				log_cmd_error("The cell type `%s' is currently not supported. Try one of these:%s\n",
-						args[argidx].c_str(), cell_type_list.c_str());
+						args[argidx], cell_type_list);
 			}
 
-			if (std::count(selected_cell_types.begin(), selected_cell_types.end(), args[argidx]) == 0)
-				selected_cell_types.push_back(args[argidx]);
+			if (std::count(selected_cell_types.begin(), selected_cell_types.end(), arg_type) == 0)
+				selected_cell_types.push_back(arg_type);
 		}
 
 		if (!rtlil_file.empty()) {
@@ -1137,7 +1152,8 @@ struct TestCellPass : public Pass {
 			for (int i = 0; i < num_iter; i++)
 			{
 				Cell* uut = nullptr;
-				RTLIL::Design *design = new RTLIL::Design;
+				RTLIL::Design uut_design;
+				RTLIL::Design *design = &uut_design;
 				if (cell_type == ID(rtlil))
 					Frontend::frontend_call(design, NULL, std::string(), "rtlil " + rtlil_file);
 				else
@@ -1151,21 +1167,20 @@ struct TestCellPass : public Pass {
 						bool is_unconverted = false;
 						for (auto *mod : design->selected_modules())
 							for (auto *cell : mod->selected_cells())
-								if (!cell->type.in(ID::$_NOT_, ID::$_AND_)) {
+								if (!cell->type.in(ID($_NOT_), ID($_AND_))) {
 									is_unconverted = true;
 									break;
 								}
 						if (is_unconverted) {
 							// skip unconverted cells
-							log_warning("Skipping %s\n", cell_type);
-							delete design;
+							log_warning("Skipping %s\n", ID::str(cell_type));
 							break;
 						} else {
 							writer = "write_aiger -ascii";
 							suffix = "aag";
 						}
 					}
-					Pass::call(design, stringf("%s %s_%s_%05d.%s", writer, write_prefix, cell_type.c_str()+1, i, suffix));
+					Pass::call(design, stringf("%s %s_%s_%05d.%s", writer, write_prefix, ID::str(cell_type).substr(1), i, suffix));
 				} else if (edges) {
 					Pass::call(design, "dump gold");
 					run_edges_test(design, verbose);
@@ -1180,7 +1195,7 @@ struct TestCellPass : public Pass {
 					Pass::call(design, "dump gold");
 					if (!nosat)
 						Pass::call(design, "sat -verify -enable_undef -prove trigger 0 -show-inputs -show-outputs miter");
-					std::string uut_name = stringf("uut_%s_%d", cell_type.substr(1), i);
+					std::string uut_name = stringf("uut_%s_%d", ID::str(cell_type).substr(1), i);
 					if (vlog_file.is_open()) {
 						Pass::call(design, stringf("copy gold %s_expr; select %s_expr", uut_name, uut_name));
 						Backend::backend_call(design, &vlog_file, "<test_cell -vlog>", "verilog -selected");
@@ -1207,24 +1222,23 @@ struct TestCellPass : public Pass {
 							// Expected to run once
 							int num_cells_estimate = costs.get(uut);
 							if (num_cells <= num_cells_estimate) {
-								log_debug("Correct upper bound for %s: %d <= %d\n", cell_type, num_cells, num_cells_estimate);
+								log_debug("Correct upper bound for %s: %d <= %d\n", design->twines().str(cell_type), num_cells, num_cells_estimate);
 							} else {
 								failed++;
 								if (worst_abs < num_cells - num_cells_estimate) {
 									worst_abs = num_cells - num_cells_estimate;
 									worst_rel = (float)(num_cells - num_cells_estimate) / (float)num_cells_estimate;
 								}
-								log_warning("Upper bound violated for %s: %d > %d\n", cell_type, num_cells, num_cells_estimate);
+								log_warning("Upper bound violated for %s: %d > %d\n", design->twines().str(cell_type), num_cells, num_cells_estimate);
 							}
 						}
 					}
 				}
-				delete design;
 			}
 			if (check_cost && failed) {
 				log_warning("Cell type %s cost underestimated in %.1f%% cases "
 					    "with worst offender being by %d (%.1f%%)\n",
-					    cell_type.c_str(), 100 * (float)failed / (float)num_iter,
+					    ID::str(cell_type), 100 * (float)failed / (float)num_iter,
 						worst_abs, 100 * worst_rel);
 			}
 		}

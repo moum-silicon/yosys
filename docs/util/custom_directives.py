@@ -21,7 +21,15 @@ from sphinx.util.nodes import make_refnode
 from sphinx.util.docfields import Field, GroupedField
 from sphinx import addnodes
 
-class TocNode(ObjectDescription):    
+import pygments
+from pygments.formatters.html import _get_ttype_class
+from pygments.token import Token
+try:
+    from furo_ys.lexers.YoscryptLexer import YoscryptLexer
+except ModuleNotFoundError:
+    from pygments.lexers.special import TextLexer as YoscryptLexer
+
+class TocNode(ObjectDescription):
     def add_target_and_index(
         self,
         name: str,
@@ -64,7 +72,7 @@ class NodeWithOptions(TocNode):
     doc_field_types = [
         GroupedField('opts', label='Options', names=('option', 'options', 'opt', 'opts')),
     ]
-    
+
     def transform_content(self, contentnode: addnodes.desc_content) -> None:
         """hack `:option -thing: desc` into a proper option list with yoscrypt highlighting"""
         newchildren = []
@@ -290,7 +298,7 @@ class CellNode(TocNode):
                          self.env.docname,
                          idx,
                          0))
-            
+
     def transform_content(self, contentnode: addnodes.desc_content) -> None:
         # Add the cell title to the body
         if 'title' in self.options:
@@ -380,7 +388,7 @@ class CellSourceNode(TocNode):
                     # only add target and index entry if this is the first
                     # description of the object with this name in this desc block
                     self.add_target_and_index(name, sig, signode)
-        
+
         # handle code
         code = '\n'.join(self.content)
         literal: Element = nodes.literal_block(code, code)
@@ -420,11 +428,11 @@ class CellGroupNode(TocNode):
 
 class TagIndex(Index):
     """A custom directive that creates a tag matrix."""
-    
+
     name = 'tag'
     localname = 'Tag Index'
     shortname = 'Tag'
-    
+
     def __init__(self, *args, **kwargs):
         super(TagIndex, self).__init__(*args, **kwargs)
 
@@ -458,14 +466,14 @@ class TagIndex(Index):
         objs = {name: (dispname, typ, docname, anchor)
                 for name, dispname, typ, docname, anchor, prio
                 in self.domain.get_objects()}
-        
+
         tmap = {}
         tags = self.domain.data[f'obj2{self.name}']
         for name, tags in tags.items():
             for tag in tags:
                 tmap.setdefault(tag,[])
                 tmap[tag].append(name)
-            
+
         for tag in tmap.keys():
             lis = content.setdefault(tag, [])
             objlis = tmap[tag]
@@ -480,11 +488,11 @@ class TagIndex(Index):
 
         return (ret, True)
 
-class CommandIndex(Index):    
+class CommandIndex(Index):
     name = 'cmd'
     localname = 'Command Reference'
     shortname = 'Command'
-    
+
     def __init__(self, *args, **kwargs):
         super(CommandIndex, self).__init__(*args, **kwargs)
 
@@ -525,7 +533,7 @@ class CommandIndex(Index):
             lis.append((
                 dispname, 0, docname,
                 anchor,
-                '', '', title 
+                '', '', title
             ))
         ret = [(k, v) for k, v in sorted(content.items())]
 
@@ -538,7 +546,7 @@ class CellIndex(CommandIndex):
 
 class PropIndex(TagIndex):
     """A custom directive that creates a properties matrix."""
-    
+
     name = 'prop'
     localname = 'Property Index'
     shortname = 'Prop'
@@ -593,6 +601,71 @@ class TitleRefRole(XRefRole):
     """XRefRole used which has the cmd title as the displayed text."""
     pass
 
+class FormattedRefRole(XRefRole):
+    """Syntax highlighted cmd invocation which links to the cmd."""
+
+    _target: str
+    _inline_node: nodes.inline
+
+    def run(self) -> tuple[list[Node], list]:
+        """Hijack to inline the ref inside the syntax highlighed literal."""
+        # effectively recreating code_role but with the yoscrypt lexer, since
+        # sphinx doesn't get add it to get_lexer_by_name
+        lexer = YoscryptLexer()
+        lexer.add_filter('tokenmerge')
+        tokens = pygments.lex(nodes.unescape(self.text, True), lexer)
+
+        classes = ['code', 'highlight', 'yoscrypt']
+        classes.extend(opt for opt in self.options.get('classes', []) if opt not in classes)
+        node = nodes.literal(self.rawtext, '', classes=classes)
+        msgs = []
+
+        done_first = False
+        empty_last = False
+        for ttype, value in tokens:
+            # check for (and skip) bad cmd references
+            if not done_first:
+                if ttype != Token.Keyword:
+                    msgs += self.inliner.reporter.warning(f"{self.name} expected keyword got {ttype}")
+                    done_first = True
+                if not value or value.isspace():
+                    msgs += self.inliner.reporter.warning(f"{self.name} expected non empty target got {value}")
+                    done_first = True
+
+            empty_last = value.isspace()
+            if ttype:
+                tclass = _get_ttype_class(ttype)
+                inline_node = nodes.inline(value, value, classes=[tclass])
+                if done_first:
+                    node += inline_node
+                else:
+                    # inject cmd reference
+                    self._target = value
+                    self._inline_node = inline_node
+                    refnodes, refmsgs = super().run()
+                    node += refnodes
+                    msgs += refmsgs
+                    done_first = True
+            else:
+                # insert as Text to decrease the verbosity of the output
+                node += nodes.Text(value)
+
+        # drop a trailing whitespace node
+        if empty_last:
+            node.pop()
+
+        return [node], msgs
+
+    def process_link(self, env: BuildEnvironment, refnode: Element, has_explicit_title: bool, title: str, target: str) -> tuple[str, str]:
+        """Replace the full target with just the cmd."""
+        return super().process_link(env, refnode, has_explicit_title, title, self._target)
+
+    def result_nodes(self, document: nodes.document, env: BuildEnvironment, node: Element, is_ref: bool) -> tuple[list[Node], list[nodes.system_message]]:
+        """Replace plain literal with inlined cmd node."""
+        node.pop()
+        node += self._inline_node
+        return super().result_nodes(document, env, node, is_ref)
+
 class OptionRole(SphinxRole):
     def run(self) -> tuple[list[Node], list]:
         return self.inliner.interpreted(self.rawtext, self.text, 'yoscrypt', self.lineno)
@@ -604,6 +677,7 @@ class CommandDomain(Domain):
     roles = {
         'ref': XRefRole(),
         'title': TitleRefRole(),
+        'fmt': FormattedRefRole(),
         'option': OptionRole(),
     }
 
@@ -621,6 +695,7 @@ class CommandDomain(Domain):
         'objects': [],      # object list
         'obj2tag': {},      # name -> tags
         'obj2title': {},    # name -> title
+        'doc2group': {},    # tracking undocumented groups
     }
 
     def get_full_qualified_name(self, node):
@@ -659,7 +734,7 @@ class CommandDomain(Domain):
         else:
             print(f"Missing ref for {target} in {fromdocname} ")
             return None
-        
+
 class CellDomain(CommandDomain):
     name = 'cell'
     label = 'Yosys internal cells'
@@ -685,6 +760,7 @@ class CellDomain(CommandDomain):
         'objects': [],      # object list
         'obj2prop': {},     # name -> properties
         'obj2title': {},    # name -> title
+        'doc2group': {},    # tracking undocumented groups
     }
 
     def get_objects(self):
@@ -693,7 +769,7 @@ class CellDomain(CommandDomain):
 
 def autoref(name, rawtext: str, text: str, lineno, inliner: Inliner,
             options=None, content=None):
-    words = text.split(' ')
+    words = text.split()
     if len(words) == 2 and words[0] == "help":
         IsLinkable = True
         thing = words[1]
@@ -730,8 +806,8 @@ def setup(app: Sphinx):
         ('cell-prop', '')
 
     app.add_role('autoref', autoref)
-    
+
     return {
-        'version': '0.3',    
+        'version': '0.3',
         'parallel_read_safe': False,
     }

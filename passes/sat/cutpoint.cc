@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/log_help.h"
 #include "kernel/sigtools.h"
 
@@ -93,7 +94,7 @@ struct CutpointPass : public Pass {
 		for (auto module : design->all_selected_modules())
 		{
 			if (module->is_selected_whole()) {
-				log("Making all outputs of module %s cut points, removing module contents.\n", log_id(module));
+				log("Making all outputs of module %s cut points, removing module contents.\n", module);
 				module->new_connections(std::vector<RTLIL::SigSig>());
 				for (auto cell : vector<Cell*>(module->cells()))
 					module->remove(cell);
@@ -116,7 +117,7 @@ struct CutpointPass : public Pass {
 						for (auto bit : sigmap(conn.second))
 							if (bit.wire)
 								wire_drivers.insert(bit);
-			
+
 			for (auto wire : module->wires())
 				if (wire->port_input)
 					for (auto bit : sigmap(wire))
@@ -125,14 +126,14 @@ struct CutpointPass : public Pass {
 			for (auto cell : module->selected_cells()) {
 				if (cell->type == ID($anyseq))
 					continue;
-				log("Removing cell %s.%s, making all cell outputs cutpoints.\n", log_id(module), log_id(cell));
+				log("Removing cell %s.%s, making all cell outputs cutpoints.\n", module, cell);
 				for (auto &conn : cell->connections()) {
 					if (cell->output(conn.first)) {
 						bool do_cut = true;
 						if (cell->input(conn.first))
 							for (auto bit : sigmap(conn.second))
 								if (wire_drivers.count(bit)) {
-									log_debug("  Treating inout port '%s' as input.\n", id2cstr(conn.first));
+									log_debug("  Treating inout port '%s' as input.\n", PooledName(design, conn.first).unescape());
 									do_cut = false;
 									break;
 								}
@@ -140,7 +141,7 @@ struct CutpointPass : public Pass {
 						if (do_cut) {
 							module->connect(conn.second, flag_undef ? Const(State::Sx, GetSize(conn.second)) : module->Anyseq(NEW_ID, GetSize(conn.second)));
 							if (cell->input(conn.first)) {
-								log_debug("  Treating inout port '%s' as output.\n", id2cstr(conn.first));
+								log_debug("  Treating inout port '%s' as output.\n", PooledName(design, conn.first).unescape());
 								for (auto bit : sigmap(conn.second))
 									wire_drivers.insert(bit);
 							}
@@ -149,17 +150,17 @@ struct CutpointPass : public Pass {
 				}
 
 				RTLIL::Cell *scopeinfo = nullptr;
-				auto cell_name = cell->name;
-				if (flag_scopeinfo && cell_name.isPublic()) {
+				IdString cell_name = cell->name;
+				if (flag_scopeinfo && cell->name.isPublic()) {
 					auto scopeinfo = module->addCell(NEW_ID, ID($scopeinfo));
 					scopeinfo->setParam(ID::TYPE, RTLIL::Const("blackbox"));
 
-					for (auto const &attr : cell->attributes)
+					for (auto &[name, value] : export_attributes(cell))
 					{
-						if (attr.first == ID::hdlname)
-							scopeinfo->attributes.insert(attr);
+						if (name == ID::hdlname)
+							scopeinfo->attributes[ID::hdlname] = value;
 						else
-							scopeinfo->attributes.emplace(stringf("\\cell_%s", RTLIL::unescape_id(attr.first)), attr.second);
+							import_attribute(scopeinfo, design->twines().add(stringf("\\cell_%s", design->twines().unescaped_str(name))), value);
 					}
 				}
 
@@ -171,7 +172,7 @@ struct CutpointPass : public Pass {
 
 			for (auto wire : module->selected_wires()) {
 				if (wire->port_output) {
-					log("Making output wire %s.%s a cutpoint.\n", log_id(module), log_id(wire));
+					log("Making output wire %s.%s a cutpoint.\n", module, wire);
 					Wire *new_wire = module->addWire(NEW_ID, wire);
 					module->swap_names(wire, new_wire);
 					module->connect(new_wire, flag_undef ? Const(State::Sx, GetSize(new_wire)) : module->Anyseq(NEW_ID, GetSize(new_wire)));
@@ -180,7 +181,7 @@ struct CutpointPass : public Pass {
 					wire->port_output = false;
 					continue;
 				}
-				log("Making wire %s.%s a cutpoint.\n", log_id(module), log_id(wire));
+				log("Making wire %s.%s a cutpoint.\n", module, wire);
 				for (auto bit : sigmap(wire))
 					cutpoint_bits.insert(bit);
 			}

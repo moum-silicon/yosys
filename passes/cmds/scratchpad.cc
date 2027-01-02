@@ -37,7 +37,7 @@ struct ScratchpadPass : public Pass {
 		log("\n");
 		log("    scratchpad [options]\n");
 		log("\n");
-		log("This pass allows to read and modify values from the scratchpad of the current\n");
+		log("This pass allows reading and modifying values from the scratchpad of the current\n");
 		log("design. Options:\n");
 		log("\n");
 		log("    -get <identifier>\n");
@@ -122,7 +122,7 @@ struct ScratchpadPass : public Pass {
 				string value = design->scratchpad_get_string(identifier);
 				if (value != expected) {
 					log_error("scratchpad entry '%s' is set to '%s' instead of the asserted '%s'\n",
-					           identifier.c_str(), value.c_str(), expected.c_str());
+					           identifier, value, expected);
 				}
 				continue;
 			}

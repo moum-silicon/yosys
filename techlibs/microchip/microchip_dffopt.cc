@@ -16,6 +16,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 
+#include "kernel/attributes/transfer.h"
 #include "kernel/sigtools.h"
 #include "kernel/yosys.h"
 
@@ -121,7 +122,7 @@ struct MicrochipDffOptPass : public Pass {
 		extra_args(args, argidx, design);
 
 		for (auto module : design->selected_modules()) {
-			log("Optimizing FFs in %s.\n", log_id(module));
+			log("Optimizing FFs in %s.\n", module);
 
 			SigMap sigmap(module);
 			dict<SigBit, pair<LutData, Cell *>> bit_to_lut;
@@ -132,7 +133,7 @@ struct MicrochipDffOptPass : public Pass {
 				for (auto port : cell->connections())
 					for (auto bit : port.second)
 						bit_uses[sigmap(bit)]++;
-				if (cell->get_bool_attribute(ID::keep))
+				if (cell->attributes.get_bool(ID::keep))
 					continue;
 				if (cell->type == ID(INV)) {
 					SigBit sigout = sigmap(cell->getPort(ID::Y));
@@ -169,7 +170,7 @@ struct MicrochipDffOptPass : public Pass {
 					continue;
 				if (cell->getPort(ID(LAT)).is_fully_ones()) // skip latch
 					continue;
-				if (cell->get_bool_attribute(ID::keep)) // keep attribute
+				if (cell->attributes.get_bool(ID::keep)) // keep attribute
 					continue;
 				if (!cell->getPort(ID(ALn)).is_fully_ones()) // async FF
 					continue;
@@ -294,7 +295,7 @@ struct MicrochipDffOptPass : public Pass {
 					ports += " + S";
 				if (worthy_post_ce)
 					ports += " + CE";
-				log("  Merging D%s LUTs for %s/%s (%d -> %d)\n", ports, log_id(cell), log_id(sig_Q.wire),
+				log("  Merging D%s LUTs for %s/%s (%d -> %d)\n", ports, cell, sig_Q.wire,
 				    GetSize(lut_d.second), GetSize(final_lut.second));
 
 				// Okay, we're doing it.  Unmap ports.
@@ -323,7 +324,7 @@ struct MicrochipDffOptPass : public Pass {
 				default:
 					log_assert(!"unknown lut size");
 				}
-				lut_cell->attributes = cell_d->attributes;
+				copy_attributes(lut_cell, cell_d);
 				Wire *lut_out = module->addWire(NEW_ID);
 				lut_cell->setParam(ID::INIT, final_lut.first);
 				cell->setPort(ID::D, lut_out);

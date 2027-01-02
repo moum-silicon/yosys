@@ -18,28 +18,24 @@
  */
 
 #include "kernel/yosys.h"
-#include "kernel/sigtools.h"
+#include "techlibs/ice40/ice40_dsp.h"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-#include "techlibs/ice40/ice40_dsp_pm.h"
-
-void create_ice40_dsp(ice40_dsp_pm &pm)
+void create_ice40_dsp(Ice40Dsp &pm, const Ice40Dsp::Match &st)
 {
-	auto &st = pm.st_ice40_dsp;
+	log("Checking %s.%s for iCE40 DSP inference.\n", pm.module, st.mul);
 
-	log("Checking %s.%s for iCE40 DSP inference.\n", log_id(pm.module), log_id(st.mul));
-
-	log_debug("ffA:    %s\n", log_id(st.ffA, "--"));
-	log_debug("ffB:    %s\n", log_id(st.ffB, "--"));
-	log_debug("ffCD:   %s\n", log_id(st.ffCD, "--"));
-	log_debug("mul:    %s\n", log_id(st.mul, "--"));
-	log_debug("ffFJKG: %s\n", log_id(st.ffFJKG, "--"));
-	log_debug("ffH:    %s\n", log_id(st.ffH, "--"));
-	log_debug("add:    %s\n", log_id(st.add, "--"));
-	log_debug("mux:    %s\n", log_id(st.mux, "--"));
-	log_debug("ffO:    %s\n", log_id(st.ffO, "--"));
+	log_debug("ffA:    %s\n", st.ffA ? st.ffA->name.unescape() : "--");
+	log_debug("ffB:    %s\n", st.ffB ? st.ffB->name.unescape() : "--");
+	log_debug("ffCD:   %s\n", st.ffCD ? st.ffCD->name.unescape() : "--");
+	log_debug("mul:    %s\n", st.mul ? st.mul->name.unescape() : "--");
+	log_debug("ffFJKG: %s\n", st.ffFJKG ? st.ffFJKG->name.unescape() : "--");
+	log_debug("ffH:    %s\n", st.ffH ? st.ffH->name.unescape() : "--");
+	log_debug("add:    %s\n", st.add ? st.add->name.unescape() : "--");
+	log_debug("mux:    %s\n", st.mux ? st.mux->name.unescape() : "--");
+	log_debug("ffO:    %s\n", st.ffO ? st.ffO->name.unescape() : "--");
 	log_debug("\n");
 
 	if (GetSize(st.sigA) > 16) {
@@ -64,7 +60,7 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 
 	Cell *cell = st.mul;
 	if (cell->type == ID($mul)) {
-		log("  replacing %s with SB_MAC16 cell.\n", log_id(st.mul->type));
+		log("  replacing %s with SB_MAC16 cell.\n", st.mul->type.unescape());
 
 		cell = pm.module->addCell(NEW_ID, ID(SB_MAC16));
 		pm.module->swap_names(cell, st.mul);
@@ -90,6 +86,9 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 	cell->setPort(ID::B, B);
 	cell->setPort(ID::C, CD.extract(16, 16));
 	cell->setPort(ID::D, CD.extract(0, 16));
+	pm.add_siguser(A, cell);
+	pm.add_siguser(B, cell);
+	pm.add_siguser(CD, cell);
 
 	cell->setParam(ID(A_REG), st.ffA ? State::S1 : State::S0);
 	cell->setParam(ID(B_REG), st.ffB ? State::S1 : State::S0);
@@ -132,25 +131,25 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 		cell->setPort(ID(CE), State::S1);
 		cell->setParam(ID(NEG_TRIGGER), st.clock_pol ? State::S0 : State::S1);
 
-		log("  clock: %s (%s)", log_signal(st.clock), st.clock_pol ? "posedge" : "negedge");
+		log("  clock: %s (%s)\n", log_signal(st.clock), st.clock_pol ? "posedge" : "negedge");
 
 		if (st.ffA)
-			log(" ffA:%s", log_id(st.ffA));
+			log(" ffA:%s\n", st.ffA);
 
 		if (st.ffB)
-			log(" ffB:%s", log_id(st.ffB));
+			log(" ffB:%s\n", st.ffB);
 
 		if (st.ffCD)
-			log(" ffCD:%s", log_id(st.ffCD));
+			log(" ffCD:%s\n", st.ffCD);
 
 		if (st.ffFJKG)
-			log(" ffFJKG:%s", log_id(st.ffFJKG));
+			log(" ffFJKG:%s\n", st.ffFJKG);
 
 		if (st.ffH)
-			log(" ffH:%s", log_id(st.ffH));
+			log(" ffH:%s\n", st.ffH);
 
 		if (st.ffO)
-			log(" ffO:%s", log_id(st.ffO));
+			log(" ffO:%s\n", st.ffO);
 
 		log("\n");
 	}
@@ -196,9 +195,9 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 	if (st.add) {
 		accum = (st.ffO && st.add->getPort(st.addAB == ID::A ? ID::B : ID::A) == st.sigO);
 		if (accum)
-			log("  accumulator %s (%s)\n", log_id(st.add), log_id(st.add->type));
+			log("  accumulator %s (%s)\n", st.add, st.add->type.unescape());
 		else
-			log("  adder %s (%s)\n", log_id(st.add), log_id(st.add->type));
+			log("  adder %s (%s)\n", st.add, st.add->type.unescape());
 		cell->setPort(ID(ADDSUBTOP), st.add->type == ID($add) ? State::S0 : State::S1);
 		cell->setPort(ID(ADDSUBBOT), st.add->type == ID($add) ? State::S0 : State::S1);
 	} else {
@@ -270,8 +269,9 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 	if (cell != st.mul)
 		pm.autoremove(st.mul);
 	else
-		pm.blacklist(st.mul);
+		pm.denylist(st.mul);
 	pm.autoremove(st.ffFJKG);
+	pm.autoremove(st.ffH);
 	pm.autoremove(st.add);
 }
 
@@ -311,8 +311,10 @@ struct Ice40DspPass : public Pass {
 		}
 		extra_args(args, argidx, design);
 
-		for (auto module : design->selected_modules())
-			ice40_dsp_pm(module, module->selected_cells()).run_ice40_dsp(create_ice40_dsp);
+		for (auto module : design->selected_modules()) {
+			MatchContext ctx(module);
+			Ice40Dsp(ctx, module->selected_cells()).run(create_ice40_dsp);
+		}
 	}
 } Ice40DspPass;
 

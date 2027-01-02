@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!@PYTHON_SHEBANG@
 #
 # yosys -- Yosys Open SYnthesis Suite
 #
@@ -18,7 +18,7 @@
 #
 
 import os, sys, getopt, re, bisect, json
-##yosys-sys-path##
+sys.path += [os.path.dirname(os.path.realpath(__file__)) + p for p in ["/share/python3", "/../share/@YOSYS_PROGRAM_PREFIX@yosys/python3"]]
 from smtio import SmtIo, SmtOpts, MkVcd
 from ywio import ReadWitness, WriteWitness, WitnessValues
 from collections import defaultdict
@@ -745,7 +745,7 @@ def ywfile_signal(sig, step, mask=None):
         for wire in smt_wires[sig.path]:
             width, offset = wire["width"], wire["offset"]
 
-            smt_bool = smt.net_width(topmod, wire["smtpath"]) == 1
+            smt_bool = smt.witness_is_bool(topmod, wire)
 
             offset = max(offset, 0)
 

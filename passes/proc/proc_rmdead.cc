@@ -115,8 +115,8 @@ static void proc_rmdead_impl(RTLIL::SwitchRule *sw, int &counter, int &full_case
 			pool.take_all();
 	}
 
-	if (pool.empty() && !sw->get_bool_attribute(ID::full_case)) {
-		sw->set_bool_attribute(ID::full_case);
+	if (pool.empty() && !sw->attributes.get_bool(ID::full_case)) {
+		sw->attributes.set_bool(ID::full_case);
 		full_case_counter++;
 	}
 }
@@ -154,10 +154,10 @@ struct ProcRmdeadPass : public Pass {
 					proc_rmdead(switch_it, counter, full_case_counter);
 				if (counter > 0)
 					log("Removed %d dead cases from process %s in module %s.\n", counter,
-							log_id(proc), log_id(mod));
+							proc, mod);
 				if (full_case_counter > 0)
 					log("Marked %d switch rules as full_case in process %s in module %s.\n",
-							full_case_counter, log_id(proc), log_id(mod));
+							full_case_counter, proc, mod);
 				total_counter += counter;
 			}
 		}

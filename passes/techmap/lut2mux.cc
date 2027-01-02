@@ -33,7 +33,7 @@ int lut2mux(Cell *cell, bool word_mode)
 	if (GetSize(sig_a) == 1)
 	{
 		if (!word_mode)
-			cell->module->addMuxGate(NEW_ID, lut.extract(0)[0], lut.extract(1)[0], sig_a, sig_y); 
+			cell->module->addMuxGate(NEW_ID, lut.extract(0)[0], lut.extract(1)[0], sig_a, sig_y);
 		else
 		    cell->module->addMux(NEW_ID, lut.extract(0)[0], lut.extract(1)[0], sig_a, sig_y);
 	}
@@ -47,11 +47,11 @@ int lut2mux(Cell *cell, bool word_mode)
 		Const lut1 = lut.extract(0, GetSize(lut)/2);
 		Const lut2 = lut.extract(GetSize(lut)/2, GetSize(lut)/2);
 
-		count += lut2mux(cell->module->addLut(NEW_ID, sig_a_lo, sig_y1, lut1), word_mode); 
+		count += lut2mux(cell->module->addLut(NEW_ID, sig_a_lo, sig_y1, lut1), word_mode);
 		count += lut2mux(cell->module->addLut(NEW_ID, sig_a_lo, sig_y2, lut2), word_mode);
 
 		if (!word_mode)
-			cell->module->addMuxGate(NEW_ID, sig_y1, sig_y2, sig_a_hi, sig_y); 
+			cell->module->addMuxGate(NEW_ID, sig_y1, sig_y2, sig_a_hi, sig_y);
 		else
 			cell->module->addMux(NEW_ID, sig_y1, sig_y2, sig_a_hi, sig_y);
 	}
@@ -78,7 +78,7 @@ struct Lut2muxPass : public Pass {
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
 	{
 		log_header(design, "Executing LUT2MUX pass (convert $lut to $mux/$_MUX_).\n");
-			log("ARGS:"); for (auto &a: args) log(" [%s]", a.c_str()); log("\n");
+		std::string message = "ARGS:"; for (auto &a: args) message += stringf(" [%s]", a); log("%s\n", message);
 
 		size_t argidx;
 		bool word_mode = false;
@@ -97,7 +97,7 @@ struct Lut2muxPass : public Pass {
 			if (cell->type == ID($lut)) {
 				IdString cell_name = cell->name;
 				int count = lut2mux(cell, word_mode);
-				log("Converted %s.%s to %d MUX cells.\n", log_id(module), log_id(cell_name), count);
+				log("Converted %s.%s to %d MUX cells.\n", module, PooledName(module, cell_name).unescape(), count);
 			}
 		}
 	}
